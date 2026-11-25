@@ -12,7 +12,7 @@ LEVEL_NAMES = ("CRITICAL", "ERROR", "WARNING", "INFO", "DEBUG")
 # Settings screen groups -> Deck logger names. Screens log under their class
 # name in lower case. The backend has its own map for its modules.
 LOG_GROUPS: Dict[str, List[str]] = {
-    "camera": ["camera", "camerafeedscreen"],
+    "camera": ["camera", "camerafeedscreen", "lidar_view", "lidarscreen"],
     "servo": ["servo_screen", "servoconfigscreen"],
     "controller": ["controller", "controllerconfigscreen"],
     "scenes": ["home_screen", "homescreen", "scenescreen"],

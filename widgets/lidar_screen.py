@@ -17,7 +17,7 @@ from collections import deque
 from typing import Dict, List, Optional
 
 import numpy as np
-from PyQt6.QtCore import QPointF, QRectF, Qt, QTimer, pyqtSignal
+from PyQt6.QtCore import QEvent, QPointF, QRectF, Qt, QTimer, pyqtSignal
 from PyQt6.QtGui import (QBrush, QColor, QFont, QImage, QLinearGradient, QPainter, QPainterPath, QPen, QPixmap,
                          QMatrix4x4, QPolygonF, QRadialGradient, QVector2D, QVector3D)
 from PyQt6.QtOpenGL import (QOpenGLBuffer, QOpenGLFramebufferObject, QOpenGLShader, QOpenGLShaderProgram, QOpenGLVersionFunctionsFactory,
@@ -26,7 +26,7 @@ from PyQt6.QtOpenGLWidgets import QOpenGLWidget
 from PyQt6.QtWidgets import QFrame, QHBoxLayout, QLabel, QPushButton, QVBoxLayout, QWidget
 
 from core.logger import get_logger
-from core.lidar_frames import FRAME_MAGIC, decode_frame, detect_people
+from core.lidar_frames import FRAME_MAGICS, decode_frame, detect_people
 from core.lidar_sim import DOME_HALF_ANGLE_DEG, SENSOR_POS, LidarSimulator
 from core.theme_manager import theme_manager
 from widgets.base_screen import BaseScreen
@@ -64,13 +64,16 @@ VIEW_ORDER = ("chase", "top", "eye")
 HEAD_POS = np.array([0.0, 0.15, .82])
 CAMERA_HFOV_DEG = 66.0
 ATTENTION_MATCH_DEG = 12.0
-ATTENTION_TIMEOUT_S = 1.5
+ATTENTION_TIMEOUT_S = 5.0
 PROXIMITY_RANGE_M = 1.2
 PROXIMITY_DANGER_M = 0.5
 PROXIMITY_SECTORS = 48
 ROBOT_RADIUS_M = 0.55
+OBSTACLE_MAX_Z_M = 1.5
 LIVE_TIMEOUT_S = 3.0
 LIVE_DETECT_FRAMES = 3
+NOTICE_SECONDS = 5.0
+STATUS_POLL_S = 2.0
 
 FLOOR_HEIGHT = 0.06
 VOXEL_SIZE = 0.2
@@ -79,7 +82,15 @@ FOG_NEAR_M = 2.5
 FOG_RANGE_M = 13.0
 FOG_FLOOR = 0.28
 TRACK_MATCH_M = 0.8
-TRACK_TIMEOUT_S = 1.0
+TRACK_VISIBLE_S = 1.0
+TRACK_KEEP_S = 2.5
+TRACK_MATCH_GROWTH_M = 0.5
+CENTRE_DEADBAND_M = 0.06
+CENTRE_CREEP = 0.15
+STILL_DISTANCE_M = 0.06
+HEADING_MIN_MOVE_M = 0.1
+SHORT_CONFIRM_MOVE_M = 0.3
+DISPLAY_EASE = 12.0
 TRAIL_SECONDS = 3.0
 POP_SECONDS = 0.8
 GLOW_DOWNSAMPLE = 4
@@ -101,7 +112,19 @@ PALETTES = {
     },
 }
 PALETTE = PALETTES["cyan"]
-BLIND_COL = (232, 64, 42)
+BLIND_COL = (150, 160, 165)
+BLIND_DANGER = (232, 64, 42)
+BLIND_FILL_ALPHA = 0.55
+BLIND_EDGE_ALPHA = 0.35
+RING_RADII_M = (1.0, 2.0, 5.0, 10.0)
+RING_COL = (140, 220, 255)
+RING_ALPHA = 0.22
+RING_LABEL_ALPHA = 0.6
+RING_INSET_RAD = 0.15
+RING_LABEL_ANGLE_RAD = 0.55
+ZOOM_MIN_M = 3.5
+ZOOM_MAX_M = 20.0
+DPAD_ZOOM_STEP = 0.85
 
 
 def _read_mtl_colours(path: str) -> Dict[str, tuple]:
@@ -235,22 +258,46 @@ def _splat(buf: np.ndarray, flat_index: np.ndarray, rgb: np.ndarray):
 
 
 class PersonTrack:
-    """A tracked mover: smoothed heading, walking speed, gait phase and trail."""
+    """A tracked mover: filtered centre, smoothed heading, walking speed, gait phase and trail.
+
+    The centre only follows small movements slowly so sensor noise doesn't
+    make a standing person walk on the spot. The drawn position eases toward
+    a short prediction so figures glide between 10 Hz scans.
+    """
 
     def __init__(self, track_id: int, centre, now: float):
         self.id = track_id
         self.centre = np.array(centre, dtype=np.float64)
+        self.display = self.centre.copy()
+        self.origin = self.centre.copy()
         self.heading = np.array([0.0, 1.0])
+        self.velocity = np.zeros(2)
         self.speed = 0.0
         self.phase = 0.0
         self.first_seen = now
         self.last_seen = now
+        self.confirmed = False
+        self.pop_start: Optional[float] = None
         self.trail: deque = deque()
         self.detection: Dict = {}
 
+    def predicted(self, now: float, limit: float) -> np.ndarray:
+        return self.centre + self.velocity * min(max(0.0, now - self.last_seen), limit)
+
+    def visible(self, now: float) -> bool:
+        return self.confirmed and now - self.last_seen <= TRACK_VISIBLE_S
+
     def update(self, detection: Dict, now: float):
-        x0, y0, x1, y1, _ = detection["box"]
-        self.centre = np.array([(x0 + x1) / 2, (y0 + y1) / 2])
+        if "centre" in detection:
+            measured = np.array(detection["centre"], dtype=np.float64)
+        else:
+            x0, y0, x1, y1, _ = detection["box"]
+            measured = np.array([(x0 + x1) / 2, (y0 + y1) / 2])
+        step = measured - self.centre
+        if np.linalg.norm(step) < CENTRE_DEADBAND_M:
+            self.centre = self.centre + step * CENTRE_CREEP
+        else:
+            self.centre = measured
         self.detection = detection
         self.last_seen = now
         self.trail.append((self.centre[0], self.centre[1], now))
@@ -261,10 +308,19 @@ class PersonTrack:
             dx, dy = b[0] - a[0], b[1] - a[1]
             dist = math.hypot(dx, dy)
             dt = max(0.05, b[2] - a[2])
-            self.speed += (dist / dt - self.speed) * 0.2
-            if dist > 0.03:
+            rate = dist / dt if dist >= STILL_DISTANCE_M else 0.0
+            self.speed += (rate - self.speed) * 0.2
+            if dist > HEADING_MIN_MOVE_M:
                 h = self.heading * 0.8 + np.array([dx, dy]) / dist * 0.2
                 self.heading = h / max(1e-6, np.linalg.norm(h))
+        self.velocity = self.heading * self.speed
+        if not self.confirmed:
+            self.confirmed = (not detection.get("short") or detection.get("label") == "PERSON"
+                              or float(np.linalg.norm(self.centre - self.origin)) >= SHORT_CONFIRM_MOVE_M)
+
+    def advance(self, now: float, dt: float):
+        target = self.predicted(now, SCAN_INTERVAL_S * 1.5)
+        self.display += (target - self.display) * min(1.0, dt * DISPLAY_EASE)
 
 
 class LidarSceneMixin:
@@ -272,6 +328,7 @@ class LidarSceneMixin:
 
     def _init_scene(self, model_triangles: int = MODEL_MAX_TRIANGLES):
         self.scans: deque = deque(maxlen=SCAN_HISTORY)
+        self.scan_version = 0
         self.voxels: Dict[tuple, float] = {}
         self.tracks: Dict[int, PersonTrack] = {}
         self._next_track = 0
@@ -287,6 +344,11 @@ class LidarSceneMixin:
         self._drag_pos: Optional[QPointF] = None
         self.focus_track: Optional[int] = None
         self.proximity = np.full(PROXIMITY_SECTORS, np.inf)
+        self.nearest_object: Optional[float] = None
+        self.sensor_pos = np.array(SENSOR_POS, dtype=np.float64)
+        self.head_pan_deg = 0.0
+        self.notice: Optional[tuple] = None
+        self.empty_message = ("NO LIDAR CONNECTED", "Press TEST DATA to preview the view with a simulated scene")
         self._start = time.monotonic()
         self._last_frame = self._start
         self._layer_cache = None
@@ -307,10 +369,12 @@ class LidarSceneMixin:
         now = time.monotonic()
         self.simulated = simulated
         self.last_scan_time = now
+        self.scan_version += 1
         pts = np.asarray(points, dtype=np.float64).reshape(-1, 3)
 
+        shown = self._update_tracks(detections, now)
         in_person = np.zeros(len(pts), dtype=bool)
-        for det in detections:
+        for det in shown:
             x0, y0, x1, y1, top = det["box"]
             in_person |= ((pts[:, 0] >= x0) & (pts[:, 0] <= x1) & (pts[:, 1] >= y0) & (pts[:, 1] <= y1)
                           & (pts[:, 2] <= top + 0.1))
@@ -319,7 +383,9 @@ class LidarSceneMixin:
         self.scans.append({"floor": pts[floor], "person": pts[in_person]})
 
         self.proximity = np.full(PROXIMITY_SECTORS, np.inf)
-        near = pts[static]
+        near = pts[(pts[:, 2] >= FLOOR_HEIGHT) & (pts[:, 2] <= OBSTACLE_MAX_Z_M)]
+        obstacles = pts[static & (pts[:, 2] <= OBSTACLE_MAX_Z_M)]
+        self.nearest_object = float(np.hypot(obstacles[:, 0], obstacles[:, 1]).min()) if len(obstacles) else None
         if len(near):
             dist = np.hypot(near[:, 0], near[:, 1])
             close = dist < ROBOT_RADIUS_M + PROXIMITY_RANGE_M
@@ -334,38 +400,119 @@ class LidarSceneMixin:
                 self.voxels[k] = now
         self.voxels = {k: t for k, t in self.voxels.items() if now - t <= VOXEL_LIFETIME_S}
 
-        self._update_tracks(detections, now)
-
-    def _update_tracks(self, detections: List[Dict], now: float):
-        unmatched = set(self.tracks)
+    def _update_tracks(self, detections: List[Dict], now: float) -> List[Dict]:
+        """Match detections to tracks (closest pairs first) and return the detections of confirmed tracks.
+        A track survives TRACK_KEEP_S without a match, so someone briefly hidden keeps their identity."""
+        centres = []
         for det in detections:
-            x0, y0, x1, y1, _ = det["box"]
-            centre = np.array([(x0 + x1) / 2, (y0 + y1) / 2])
-            best, best_d = None, TRACK_MATCH_M
-            for tid in unmatched:
-                d = float(np.linalg.norm(self.tracks[tid].centre - centre))
-                if d < best_d:
-                    best, best_d = tid, d
-            if best is None:
-                best = self._next_track
-                self._next_track += 1
-                self.tracks[best] = PersonTrack(best, centre, now)
+            if "centre" in det:
+                centres.append(np.array(det["centre"], dtype=np.float64))
             else:
-                unmatched.discard(best)
-            self.tracks[best].update(det, now)
+                x0, y0, x1, y1, _ = det["box"]
+                centres.append(np.array([(x0 + x1) / 2, (y0 + y1) / 2]))
+        pairs = []
+        for i, c in enumerate(centres):
+            for tid, tr in self.tracks.items():
+                gap = min(1.0, now - tr.last_seen)
+                d = float(np.linalg.norm(tr.predicted(now, 1.0) - c))
+                if d < TRACK_MATCH_M + gap * TRACK_MATCH_GROWTH_M:
+                    pairs.append((d, i, tid))
+        pairs.sort()
+        assigned: Dict[int, int] = {}
+        used = set()
+        for _, i, tid in pairs:
+            if i in assigned or tid in used:
+                continue
+            assigned[i] = tid
+            used.add(tid)
+        shown = []
+        for i, det in enumerate(detections):
+            tid = assigned.get(i)
+            if tid is None:
+                tid = self._next_track
+                self._next_track += 1
+                self.tracks[tid] = PersonTrack(tid, centres[i], now)
+            tr = self.tracks[tid]
+            tr.update(det, now)
+            if tr.confirmed:
+                if tr.pop_start is None:
+                    tr.pop_start = now
+                shown.append(det)
         for tid in list(self.tracks):
-            if now - self.tracks[tid].last_seen > TRACK_TIMEOUT_S:
+            if now - self.tracks[tid].last_seen > TRACK_KEEP_S:
                 del self.tracks[tid]
+        return shown
+
+    def apply_yaw(self, delta: float):
+        """Turn everything remembered from earlier scans by the body's turn since then, so walls and
+        people stay where they are in the room instead of swinging round with WALL-E."""
+        if abs(delta) < 1e-4:
+            return
+        c, s = math.cos(-delta), math.sin(-delta)
+        rot = np.array([[c, -s], [s, c]])
+
+        def turn(xy):
+            return np.asarray(xy, dtype=np.float64) @ rot.T
+
+        if self.voxels:
+            keys = np.array(list(self.voxels.keys()), dtype=np.float64)
+            times = list(self.voxels.values())
+            centres = (keys + 0.5) * VOXEL_SIZE
+            centres[:, :2] = turn(centres[:, :2])
+            moved: Dict[tuple, float] = {}
+            for k, t in zip(map(tuple, np.floor(centres / VOXEL_SIZE).astype(np.int32)), times):
+                moved[k] = max(t, moved.get(k, t))
+            self.voxels = moved
+        for scan in self.scans:
+            for kind in ("floor", "person"):
+                pts = scan[kind]
+                if len(pts):
+                    pts = pts.copy()
+                    pts[:, :2] = turn(pts[:, :2])
+                    scan[kind] = pts
+        for tr in self.tracks.values():
+            tr.centre, tr.display, tr.origin = turn(tr.centre), turn(tr.display), turn(tr.origin)
+            tr.heading, tr.velocity = turn(tr.heading), turn(tr.velocity)
+            tr.trail = deque((*turn((x, y)), t) for x, y, t in tr.trail)
+        self.scan_version += 1
+
+    def set_sensor_pos(self, pos):
+        pos = np.asarray(pos, dtype=np.float64)
+        if np.allclose(pos, self.sensor_pos, atol=1e-4):
+            return
+        self.sensor_pos = pos
+        self._sensor_moved()
+
+    def _sensor_moved(self):
+        """Hook for renderers that cache geometry built around the sensor."""
+
+    def show_notice(self, text: str, colour: tuple):
+        self.notice = (text, colour, time.monotonic() + NOTICE_SECONDS)
+
+    def visible_tracks(self, now: Optional[float] = None) -> List[PersonTrack]:
+        now = time.monotonic() if now is None else now
+        return [t for t in self.tracks.values() if t.visible(now)]
+
+    def advance_tracks(self, now: float, dt: float):
+        for tr in self.tracks.values():
+            tr.advance(now, dt)
+
+    def nearest_person(self) -> Optional[float]:
+        dists = [t.detection.get("distance") for t in self.visible_tracks()]
+        dists = [d for d in dists if d is not None]
+        return min(dists) if dists else None
 
     def clear(self):
         self.scans.clear()
         self.voxels.clear()
         self.tracks.clear()
+        self.scan_version += 1
         self.simulated = False
+        self.nearest_object = None
         self.update()
 
     def tracked_count(self) -> int:
-        return len(self.tracks)
+        return len(self.visible_tracks())
 
     # ---------- camera ----------
 
@@ -379,8 +526,8 @@ class LidarSceneMixin:
         self.auto_sway = True
         self.update()
 
-    def next_view(self) -> str:
-        self.preset = VIEW_ORDER[(VIEW_ORDER.index(self.preset) + 1) % len(VIEW_ORDER)]
+    def next_view(self, step: int = 1) -> str:
+        self.preset = VIEW_ORDER[(VIEW_ORDER.index(self.preset) + step) % len(VIEW_ORDER)]
         self.reset_view()
         return self.preset
 
@@ -395,8 +542,33 @@ class LidarSceneMixin:
         self._drag_pos = event.position()
         self.auto_sway = False
 
+    def zoom(self, factor: float):
+        """Scale the camera distance; the eye view has a fixed position so it doesn't zoom."""
+        if self.preset == "eye":
+            return
+        self.distance = min(ZOOM_MAX_M, max(ZOOM_MIN_M, self.distance * factor))
+        self.auto_sway = False
+        self.update()
+
+    def _init_touch(self):
+        self._pinching = False
+        self.setAttribute(Qt.WidgetAttribute.WA_AcceptTouchEvents)
+        self.grabGesture(Qt.GestureType.PinchGesture)
+
+    def event(self, event):
+        if event.type() == QEvent.Type.Gesture:
+            pinch = event.gesture(Qt.GestureType.PinchGesture)
+            if pinch is not None:
+                self._pinching = pinch.state() not in (Qt.GestureState.GestureFinished, Qt.GestureState.GestureCanceled)
+                factor = pinch.scaleFactor()
+                if factor > 0:
+                    self.zoom(1.0 / factor)
+                event.accept()
+                return True
+        return super().event(event)
+
     def mouseMoveEvent(self, event):
-        if self._drag_pos is None:
+        if self._drag_pos is None or self._pinching:
             return
         delta = event.position() - self._drag_pos
         self._drag_pos = event.position()
@@ -414,18 +586,15 @@ class LidarSceneMixin:
         self.reset_view()
 
     def wheelEvent(self, event):
-        if self.preset == "eye":
-            return
-        step = 0.9 if event.angleDelta().y() > 0 else 1.1
-        self.distance = min(20.0, max(3.5, self.distance * step))
-        self.auto_sway = False
-        self.update()
+        self.zoom(0.9 if event.angleDelta().y() > 0 else 1.1)
 
     def _camera(self, t: float):
         sway = DRIFT_AMPLITUDE * math.sin(t * DRIFT_SPEED) if self.auto_sway else 0.0
         if self.preset == "eye":
             sway *= 0.4
         goal = self.yaw_offset + sway
+        if self.preset == "eye":
+            goal += math.radians(self.head_pan_deg)
         self._yaw += (goal - self._yaw) * CAMERA_EASE
         if self.preset == "eye":
             pos = HEAD_POS.astype(np.float64)
@@ -498,6 +667,25 @@ class LidarSceneMixin:
             painter.drawPolygon(QPolygonF([QPointF(sx[i], sy[i]) for i in face]))
         painter.setBrush(Qt.BrushStyle.NoBrush)
 
+    @staticmethod
+    def _ring_points(radius: float) -> np.ndarray:
+        """Floor arc in front of the sensor at a distance from WALL-E's centre, inside the lidar's view."""
+        half = math.radians(DOME_HALF_ANGLE_DEG) - RING_INSET_RAD
+        ang = np.linspace(-half, half, 64)
+        return np.stack([np.sin(ang) * radius, np.cos(ang) * radius, np.full(len(ang), 0.003)], axis=1)
+
+    def _draw_ring_labels(self, painter: QPainter, cam):
+        if self.preset == "eye":
+            return
+        font = QFont("Arial")
+        font.setPixelSize(12)
+        painter.setFont(font)
+        painter.setPen(_rgb(RING_COL, 255 * RING_LABEL_ALPHA))
+        for r in RING_RADII_M:
+            p = self._p1(cam, (math.sin(RING_LABEL_ANGLE_RAD) * r, math.cos(RING_LABEL_ANGLE_RAD) * r, 0))
+            if p:
+                painter.drawText(QPointF(p[0] + 4, p[1] - 3), f"{r:g} m")
+
     def _label(self, painter: QPainter, x: float, y: float, text: str, colour: QColor, leader: bool = False):
         if leader:
             line = QColor(colour)
@@ -544,7 +732,7 @@ class LidarSceneMixin:
         return self._layer_cache[1], self._layer_cache[2]
 
     def _draw_trails_and_rings(self, painter: QPainter, cam, now: float):
-        for tr in self.tracks.values():
+        for tr in self.visible_tracks(now):
             rgb = PALETTE["person"] if tr.detection.get("label") == "PERSON" else PALETTE["unknown"]
             pts = list(tr.trail)
             for i in range(1, len(pts)):
@@ -554,13 +742,13 @@ class LidarSceneMixin:
                     painter.setPen(QPen(_rgb(rgb, 255 * 0.6 * i / len(pts)), 2.5))
                     painter.drawLine(QPointF(a[0], a[1]), QPointF(b[0], b[1]))
             ang = np.linspace(0, 2 * math.pi, 41)
-            ring = np.stack([tr.centre[0] + np.cos(ang) * 0.38, tr.centre[1] + np.sin(ang) * 0.38, np.zeros(41)], axis=1)
+            ring = np.stack([tr.display[0] + np.cos(ang) * 0.38, tr.display[1] + np.sin(ang) * 0.38, np.zeros(41)], axis=1)
             painter.setCompositionMode(QPainter.CompositionMode.CompositionMode_Plus)
             self._floor_polygon(painter, cam, ring, _rgb(rgb, 30), _rgb(rgb, 230), 2)
-            pulse = now - tr.first_seen
+            pulse = now - tr.pop_start if tr.pop_start is not None else POP_SECONDS
             if pulse < POP_SECONDS:
                 r = 0.38 + pulse * 1.2
-                ring = np.stack([tr.centre[0] + np.cos(ang) * r, tr.centre[1] + np.sin(ang) * r, np.zeros(41)], axis=1)
+                ring = np.stack([tr.display[0] + np.cos(ang) * r, tr.display[1] + np.sin(ang) * r, np.zeros(41)], axis=1)
                 self._floor_polygon(painter, cam, ring, None, _rgb(rgb, 205 * (1 - pulse / POP_SECONDS)), 2)
             painter.setCompositionMode(QPainter.CompositionMode.CompositionMode_SourceOver)
 
@@ -569,7 +757,7 @@ class LidarSceneMixin:
         rgb = PALETTE["person"] if tr.detection.get("label") == "PERSON" else PALETTE["unknown"]
         f = tr.heading
         side = np.array([f[1], -f[0]])
-        c = tr.centre
+        c = tr.display
         stride = min(1.0, tr.speed / 0.4)
         swing = stride * 0.5 * math.sin(tr.phase)
         bob = abs(math.sin(tr.phase)) * 0.03 * stride
@@ -652,6 +840,12 @@ class LidarSceneMixin:
 
         if self.simulated and self.scans:
             self._label(painter, self.width() / 2, HEADER_INSET + HEADER_HEIGHT + 30, "SIMULATED DATA", _rgb(PALETTE["unknown"]))
+        if self.notice is not None:
+            text, colour, until = self.notice
+            if time.monotonic() < until:
+                self._label(painter, self.width() / 2, HEADER_INSET + HEADER_HEIGHT + 58, text, _rgb(colour))
+            else:
+                self.notice = None
 
         if not self.scans:
             title = QFont("Arial")
@@ -660,13 +854,13 @@ class LidarSceneMixin:
             painter.setFont(title)
             painter.setPen(QColor(theme_manager.get("primary_color")))
             painter.drawText(QRectF(0, self.height() / 2 - 40, self.width(), 36),
-                             Qt.AlignmentFlag.AlignCenter, "NO LIDAR CONNECTED")
+                             Qt.AlignmentFlag.AlignCenter, self.empty_message[0])
             sub = QFont("Arial")
             sub.setPixelSize(16)
             painter.setFont(sub)
             painter.setPen(QColor(theme_manager.get("grey_light")))
             painter.drawText(QRectF(0, self.height() / 2 + 2, self.width(), 24),
-                             Qt.AlignmentFlag.AlignCenter, "Press TEST DATA to preview the view with a simulated scene")
+                             Qt.AlignmentFlag.AlignCenter, self.empty_message[1])
 
     def fps(self) -> float:
         if len(self.frame_times) < 2:
@@ -681,10 +875,10 @@ class LidarSceneMixin:
 
     def _draw_focus_beam(self, painter: QPainter, cam, now: float):
         tr = self.tracks.get(self.focus_track) if self.focus_track is not None else None
-        if tr is None or self.preset == "eye":
+        if tr is None or not tr.visible(now) or self.preset == "eye":
             return
         head = self._p1(cam, tuple(HEAD_POS))
-        target = self._p1(cam, (tr.centre[0], tr.centre[1], 1.45))
+        target = self._p1(cam, (tr.display[0], tr.display[1], 1.45))
         accent = PALETTE["accent"]
         painter.setCompositionMode(QPainter.CompositionMode.CompositionMode_Plus)
         if head and target:
@@ -695,17 +889,17 @@ class LidarSceneMixin:
                 painter.drawLine(QPointF(head[0], head[1]), QPointF(target[0], target[1]))
         pulse = 0.5 + 0.08 * math.sin(now * 6)
         ang = np.linspace(0, 2 * math.pi, 41)
-        ring = np.stack([tr.centre[0] + np.cos(ang) * pulse, tr.centre[1] + np.sin(ang) * pulse, np.zeros(41)], axis=1)
+        ring = np.stack([tr.display[0] + np.cos(ang) * pulse, tr.display[1] + np.sin(ang) * pulse, np.zeros(41)], axis=1)
         self._floor_polygon(painter, cam, ring, _rgb(accent, 22), _rgb(accent, 220), 2.5)
         painter.setCompositionMode(QPainter.CompositionMode.CompositionMode_SourceOver)
 
     def _draw_figures(self, painter: QPainter, cam, dt: float):
-        for tr in sorted(self.tracks.values(), key=lambda t: -float(np.linalg.norm(t.centre - cam[0][:2]))):
+        for tr in sorted(self.visible_tracks(), key=lambda t: -float(np.linalg.norm(t.display - cam[0][:2]))):
             self._draw_figure(painter, cam, tr, dt)
 
     def _draw_sensor_pulse(self, painter: QPainter, cam, now: float):
         age = now - self.last_scan_time
-        s = self._p1(cam, tuple(SENSOR_POS))
+        s = self._p1(cam, tuple(self.sensor_pos))
         if s and age < SCAN_INTERVAL_S and self.scans:
             grad = QRadialGradient(s[0], s[1], 26)
             grad.setColorAt(0, _rgb(PALETTE["accent"], 204 * (1 - age / SCAN_INTERVAL_S)))
@@ -734,6 +928,7 @@ class LidarView(LidarSceneMixin, QWidget):
     def __init__(self, parent=None):
         QWidget.__init__(self, parent)
         self._init_scene()
+        self._init_touch()
 
     def _draw_background(self, painter: QPainter, cam):
         painter.drawPixmap(0, 0, self._cached_layers()[0])
@@ -746,10 +941,17 @@ class LidarView(LidarSceneMixin, QWidget):
 
         half = math.radians(DOME_HALF_ANGLE_DEG)
         ang = np.linspace(half, 2 * math.pi - half, 40)
-        outer = np.stack([SENSOR_POS[0] + np.sin(ang) * 4.5, SENSOR_POS[1] + np.cos(ang) * 4.5, np.zeros(40)], axis=1)
-        inner = np.stack([SENSOR_POS[0] + np.sin(ang[::-1]) * 0.3, SENSOR_POS[1] + np.cos(ang[::-1]) * 0.3,
+        sp = self.sensor_pos
+        outer = np.stack([sp[0] + np.sin(ang) * 4.5, sp[1] + np.cos(ang) * 4.5, np.zeros(40)], axis=1)
+        inner = np.stack([sp[0] + np.sin(ang[::-1]) * 0.3, sp[1] + np.cos(ang[::-1]) * 0.3,
                           np.zeros(40)], axis=1)
-        self._floor_polygon(painter, cam, np.concatenate([outer, inner]), _rgb(BLIND_COL, 26), _rgb(BLIND_COL, 90))
+        self._floor_polygon(painter, cam, np.concatenate([outer, inner]), QColor(0, 0, 0, int(255 * BLIND_FILL_ALPHA)),
+                            _rgb(BLIND_COL, 255 * BLIND_EDGE_ALPHA))
+        pen = QPen(_rgb(RING_COL, 255 * RING_ALPHA), 1)
+        pen.setDashPattern([3, 5])
+        painter.setPen(pen)
+        for r in RING_RADII_M:
+            self._polyline(painter, cam, self._ring_points(r))
 
     def _draw_blocks(self, painter: QPainter, cam, now: float):
         if not self.voxels:
@@ -919,7 +1121,7 @@ class LidarView(LidarSceneMixin, QWidget):
                 painter.drawPolygon(QPolygonF([QPointF(sx[a], sy[a]), QPointF(sx[b], sy[b]), QPointF(sx[c], sy[c])]))
             painter.setBrush(Qt.BrushStyle.NoBrush)
 
-        sp = SENSOR_POS
+        sp = self.sensor_pos
         self._draw_box(painter, cam, (sp[0] - 0.05, sp[1] - 0.05, sp[2] - 0.06), (sp[0] + 0.05, sp[1] + 0.05, sp[2] + 0.06),
                        QColor(20, 20, 22), QColor(20, 20, 22), QColor(95, 211, 255, 230))
         self._draw_sensor_pulse(painter, cam, now)
@@ -930,6 +1132,7 @@ class LidarView(LidarSceneMixin, QWidget):
         self._last_frame = now
         self.frame_times.append(now)
         t_start = time.perf_counter()
+        self.advance_tracks(now, dt)
         painter = QPainter(self)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
         cam = self._camera(now - self._start)
@@ -942,6 +1145,7 @@ class LidarView(LidarSceneMixin, QWidget):
         self._timed("figures", self._draw_figures, painter, cam, dt)
         if self.preset != "eye":
             self._timed("robot", self._draw_robot, painter, cam, now)
+        self._timed("rings", self._draw_ring_labels, painter, cam)
         self._timed("overlay", self._draw_overlay, painter)
         painter.end()
         self._timings["total"] = self._timings.get("total", 0.0) + (time.perf_counter() - t_start)
@@ -976,10 +1180,14 @@ uniform float u_focal;
 uniform float u_min_size;
 uniform float u_max_size;
 uniform float u_dim;
+uniform float u_now;
+uniform float u_life;
 varying vec4 v_col;
 void main() {
     gl_Position = u_mvp * vec4(a_pos, 1.0);
-    v_col = vec4(a_col.rgb, a_col.a * u_dim);
+    float a = a_col.a * u_dim;
+    if (u_life > 0.0) a *= clamp(1.0 - (u_now - a_size) / u_life, 0.0, 1.0);
+    v_col = vec4(a_col.rgb, a);
     gl_PointSize = clamp(a_size * u_focal / max(gl_Position.w, 0.1), u_min_size, u_max_size);
 }
 """
@@ -1123,6 +1331,7 @@ class LidarGLView(LidarSceneMixin, QOpenGLWidget):
     def __init__(self, parent=None):
         QOpenGLWidget.__init__(self, parent)
         self._init_scene(MODEL_MAX_TRIANGLES_GL)
+        self._init_touch()
         self.gl = None
         self.program = None
         self.mesh_program = None
@@ -1136,6 +1345,12 @@ class LidarGLView(LidarSceneMixin, QOpenGLWidget):
         self._bloom_fbos = None
         self._static = {}
         self._fbo_scale = 1.0
+        self._points_cache = (None, None, None, None)
+        self._blocks_cache = (None, None, None)
+        self._buffers: Dict[str, tuple] = {}
+        self._frame_now = 0.0
+        self._static_dirty = False
+        self._cone_cache: tuple = (None, None, None)
 
     # ---------- setup ----------
 
@@ -1194,25 +1409,21 @@ class LidarGLView(LidarSceneMixin, QOpenGLWidget):
 
         half = math.radians(DOME_HALF_ANGLE_DEG)
         ang = np.linspace(half, 2 * math.pi - half, 41)
-        outer = np.stack([SENSOR_POS[0] + np.sin(ang) * 4.5, SENSOR_POS[1] + np.cos(ang) * 4.5, np.full(41, 0.002)], axis=1)
-        inner = np.stack([SENSOR_POS[0] + np.sin(ang) * 0.3, SENSOR_POS[1] + np.cos(ang) * 0.3, np.full(41, 0.002)], axis=1)
-        red = np.array(BLIND_COL) / 255.0
-        self._static["blind"] = _verts(_quads_to_tris(inner[:-1], outer[:-1], outer[1:], inner[1:]), (*red, 0.10))
+        sp = self.sensor_pos
+        outer = np.stack([sp[0] + np.sin(ang) * 4.5, sp[1] + np.cos(ang) * 4.5, np.full(41, 0.002)], axis=1)
+        inner = np.stack([sp[0] + np.sin(ang) * 0.3, sp[1] + np.cos(ang) * 0.3, np.full(41, 0.002)], axis=1)
+        grey = np.array(BLIND_COL) / 255.0
+        self._static["blind"] = _verts(_quads_to_tris(inner[:-1], outer[:-1], outer[1:], inner[1:]), (0.0, 0.0, 0.0, BLIND_FILL_ALPHA))
         edge = np.concatenate([np.stack([outer[:-1], outer[1:]], axis=1).reshape(-1, 3),
                                np.stack([inner[:-1], inner[1:]], axis=1).reshape(-1, 3),
                                np.array([inner[0], outer[0], inner[-1], outer[-1]])])
-        self._static["blind_edge"] = _verts(edge, (*red, 0.35))
+        self._static["blind_edge"] = _verts(edge, (*grey, BLIND_EDGE_ALPHA))
+        dashes = []
+        for r in RING_RADII_M:
+            arc = self._ring_points(r)
+            dashes += [arc[i:i + 2] for i in range(0, len(arc) - 1, 2)]
+        self._static["rings"] = _verts(np.concatenate(dashes), (*(np.array(RING_COL) / 255.0), RING_ALPHA))
 
-        cone_half = math.radians(CAMERA_HFOV_DEG / 2)
-        ang = np.linspace(-cone_half, cone_half, 25)
-        near = np.stack([SENSOR_POS[0] + np.sin(ang) * 0.4, SENSOR_POS[1] + np.cos(ang) * 0.4, np.full(25, 0.0025)], axis=1)
-        far = np.stack([SENSOR_POS[0] + np.sin(ang) * CAMERA_CONE_LENGTH_M, SENSOR_POS[1] + np.cos(ang) * CAMERA_CONE_LENGTH_M,
-                        np.full(25, 0.0025)], axis=1)
-        green = np.array(PALETTE["person"]) / 255.0
-        tris = _quads_to_tris(near[:-1], far[:-1], far[1:], near[1:])
-        alpha = np.tile([0.10, 0.0, 0.0, 0.10, 0.0, 0.10], 24)
-        self._static["cone"] = _verts(tris, np.concatenate([np.tile(green, (len(tris), 1)), alpha[:, None]], axis=1))
-        self._static["cone_edge"] = _verts(np.array([near[0], far[0], near[-1], far[-1]]), (*green, 0.25))
 
         ring = np.linspace(0, 2 * math.pi, 49)
         rim_pts = np.stack([np.cos(ring) * 0.9, np.sin(ring) * 0.9, np.full(49, 0.003)], axis=1)
@@ -1239,7 +1450,7 @@ class LidarGLView(LidarSceneMixin, QOpenGLWidget):
             vn /= np.maximum(np.linalg.norm(vn, axis=1, keepdims=True), 1e-9)
             rgba = np.concatenate([self.model["colours"], np.ones((len(f), 1))], axis=1)
             meshes.append(_mesh_verts(v[f].reshape(-1, 3), vn[f].reshape(-1, 3), np.repeat(rgba, 3, axis=0)))
-        sp = SENSOR_POS
+        sp = self.sensor_pos
         m, e = _box_mesh((sp[0] - 0.05, sp[1] - 0.05, sp[2] - 0.06), (sp[0] + 0.05, sp[1] + 0.05, sp[2] + 0.06),
                          (0.08, 0.08, 0.09, 1.0), (95 / 255, 211 / 255, 1.0, 0.9))
         meshes.append(m)
@@ -1257,14 +1468,39 @@ class LidarGLView(LidarSceneMixin, QOpenGLWidget):
         t = [top.redF(), top.greenF(), top.blueF(), 1]
         self._static["background"] = _verts(SCREEN_QUAD, np.array([b, b, t, b, t, t]))
 
+    def _sensor_moved(self):
+        self._static_dirty = True
+
+    def _cone_geometry(self):
+        """Camera view cone on the floor, from the head and turned with the head pan."""
+        key = round(self.head_pan_deg, 1)
+        if self._cone_cache[0] == key:
+            return self._cone_cache[1], self._cone_cache[2]
+        pan = math.radians(self.head_pan_deg)
+        cone_half = math.radians(CAMERA_HFOV_DEG / 2)
+        ang = pan + np.linspace(-cone_half, cone_half, 25)
+        hx, hy = HEAD_POS[0], HEAD_POS[1]
+        near = np.stack([hx + np.sin(ang) * 0.4, hy + np.cos(ang) * 0.4, np.full(25, 0.0025)], axis=1)
+        far = np.stack([hx + np.sin(ang) * CAMERA_CONE_LENGTH_M, hy + np.cos(ang) * CAMERA_CONE_LENGTH_M,
+                        np.full(25, 0.0025)], axis=1)
+        green = np.array(PALETTE["person"]) / 255.0
+        tris = _quads_to_tris(near[:-1], far[:-1], far[1:], near[1:])
+        alpha = np.tile([0.10, 0.0, 0.0, 0.10, 0.0, 0.10], 24)
+        cone = _verts(tris, np.concatenate([np.tile(green, (len(tris), 1)), alpha[:, None]], axis=1))
+        edge = _verts(np.array([near[0], far[0], near[-1], far[-1]]), (*green, 0.25))
+        self._cone_cache = (key, cone, edge)
+        return cone, edge
+
     # ---------- per-frame geometry ----------
 
-    def _block_geometry(self, cam, now: float):
+    def _block_geometry(self, cam):
+        """Block faces and edges. Each vertex carries its voxel's last-seen time (seconds since the
+        view started) in the size slot, and the shader fades it, so this only rebuilds when a scan
+        arrives or the camera crosses a voxel plane."""
         if not self.voxels:
             return None, None
         keys = np.array(list(self.voxels.keys()), dtype=np.float64)
-        ages = now - np.array(list(self.voxels.values()))
-        life = np.clip(1 - ages / VOXEL_LIFETIME_S, 0, 1)
+        seen = np.array(list(self.voxels.values())) - self._start
         o = keys * VOXEL_SIZE
         s = VOXEL_SIZE - 0.02
         k = _fog(o[:, :2] + s / 2)
@@ -1284,7 +1520,7 @@ class LidarGLView(LidarSceneMixin, QOpenGLWidget):
             (0.16, (cam_pos[1] > y1) & free(0, 1, 0), [(x1, y1, z0), (x0, y1, z0), (x0, y1, z1), (x1, y1, z1)]),
             (0.16, (cam_pos[1] < y0) & free(0, -1, 0), [(x0, y0, z0), (x1, y0, z0), (x1, y0, z1), (x0, y0, z1)]),
         ]
-        strength = np.clip(life * (0.45 + 0.85 * k), 0, 1.3)
+        strength = 0.45 + 0.85 * k
         col = _mix_fog(np.array(PALETTE["block"], dtype=np.float64), 0.5 + 0.5 * k) / 255.0
         tris, lines = [], []
         for base_alpha, mask, quad in faces:
@@ -1292,13 +1528,27 @@ class LidarGLView(LidarSceneMixin, QOpenGLWidget):
             if len(idx) == 0:
                 continue
             c = [np.stack([q[0][idx], q[1][idx], q[2][idx]], axis=1) for q in quad]
-            fill = np.concatenate([col[idx], np.minimum(0.6, base_alpha * strength[idx])[:, None]], axis=1)
-            edge = np.concatenate([col[idx], np.minimum(0.75, 0.35 * strength[idx])[:, None]], axis=1)
-            tris.append(_verts(_quads_to_tris(*c), np.repeat(fill, 6, axis=0)))
-            lines.append(_verts(_quads_to_lines(*c), np.repeat(edge, 8, axis=0)))
+            fill = np.concatenate([col[idx], (base_alpha * strength[idx])[:, None]], axis=1)
+            edge = np.concatenate([col[idx], (0.35 * strength[idx])[:, None]], axis=1)
+            tris.append(_verts(_quads_to_tris(*c), np.repeat(fill, 6, axis=0), np.repeat(seen[idx], 6)))
+            lines.append(_verts(_quads_to_lines(*c), np.repeat(edge, 8, axis=0), np.repeat(seen[idx], 8)))
         if not tris:
             return None, None
         return np.concatenate(tris), np.concatenate(lines)
+
+    def _scene_geometry(self, cam):
+        """Blocks, points and proximity wedges, rebuilt only when their inputs change."""
+        if self._points_cache[0] != self.scan_version:
+            core, glow = self._point_geometry()
+            self._points_cache = (self.scan_version, core, glow, self._proximity_geometry())
+        side = VOXEL_SIZE - 0.02
+        cell = tuple(np.floor(cam[0][:2] / VOXEL_SIZE).astype(int)) + tuple(np.floor((cam[0][:2] - side) / VOXEL_SIZE).astype(int))
+        key = (self.scan_version, cell)
+        if self._blocks_cache[0] != key:
+            self._blocks_cache = (key,) + self._block_geometry(cam)
+        _, blocks, block_edges = self._blocks_cache
+        _, core, glow, proximity = self._points_cache
+        return blocks, block_edges, core, glow, proximity
 
     def _point_geometry(self):
         person = np.array(PALETTE["person"], dtype=np.float64) * 0.6 + 100
@@ -1373,8 +1623,28 @@ class LidarGLView(LidarSceneMixin, QOpenGLWidget):
         for loc in range(count):
             program.disableAttributeArray(loc)
 
+    def _buffer_for(self, key: Optional[str], data: np.ndarray):
+        """Bound vertex buffer holding data. Keyed buffers only upload when the array object changes."""
+        if key is None:
+            raw = np.ascontiguousarray(data, dtype=np.float32).tobytes()
+            self.vbo.bind()
+            self.vbo.allocate(raw, len(raw))
+            return self.vbo
+        buf, held = self._buffers.get(key, (None, None))
+        if buf is None:
+            buf = QOpenGLBuffer(QOpenGLBuffer.Type.VertexBuffer)
+            buf.create()
+            buf.setUsagePattern(QOpenGLBuffer.UsagePattern.DynamicDraw)
+        buf.bind()
+        if held is not data:
+            raw = np.ascontiguousarray(data, dtype=np.float32).tobytes()
+            buf.allocate(raw, len(raw))
+        self._buffers[key] = (buf, data)
+        return buf
+
     def _draw(self, mode: int, data: Optional[np.ndarray], mvp: QMatrix4x4, round_points: bool = False,
-              min_size: float = 1.0, max_size: float = 4.0, dim: float = 1.0):
+              min_size: float = 1.0, max_size: float = 4.0, dim: float = 1.0, key: Optional[str] = None,
+              fade: bool = False):
         if data is None or len(data) == 0:
             return
         dpr = self.devicePixelRatioF()
@@ -1386,13 +1656,13 @@ class LidarGLView(LidarSceneMixin, QOpenGLWidget):
         p.setUniformValue("u_max_size", float(max_size * dpr * self._fbo_scale))
         p.setUniformValue("u_round", 1 if round_points else 0)
         p.setUniformValue("u_dim", float(dim))
-        raw = np.ascontiguousarray(data, dtype=np.float32).tobytes()
-        self.vbo.bind()
-        self.vbo.allocate(raw, len(raw))
+        p.setUniformValue("u_now", float(self._frame_now))
+        p.setUniformValue("u_life", float(VOXEL_LIFETIME_S if fade else 0.0))
+        buf = self._buffer_for(key, data)
         self._attributes(p, ((0, 0, 3), (1, 12, 4), (2, 28, 1)), VERTEX_STRIDE)
         self.gl.glDrawArrays(mode, 0, len(data))
         self._release_attributes(p, 3)
-        self.vbo.release()
+        buf.release()
 
     def _draw_mesh(self, mvp: QMatrix4x4, cam, dim: float = 1.0):
         if not self.mesh_count:
@@ -1477,6 +1747,9 @@ class LidarGLView(LidarSceneMixin, QOpenGLWidget):
 
     def _render_gl(self, cam, now: float):
         gl = self.gl
+        if self._static_dirty:
+            self._static_dirty = False
+            self._build_static()
         dpr = self.devicePixelRatioF()
         self._fbo_scale = 1.0
         gl.glViewport(0, 0, int(self.width() * dpr), int(self.height() * dpr))
@@ -1486,9 +1759,8 @@ class LidarGLView(LidarSceneMixin, QOpenGLWidget):
         gl.glEnable(GL_POINT_SPRITE)
 
         t0 = time.perf_counter()
-        blocks, block_edges = self._block_geometry(cam, now)
-        core, glow = self._point_geometry()
-        proximity = self._proximity_geometry()
+        self._frame_now = now - self._start
+        blocks, block_edges, core, glow, proximity = self._scene_geometry(cam)
         self._timings["geometry"] = self._timings.get("geometry", 0.0) + (time.perf_counter() - t0)
 
         m = self._matrices(cam)
@@ -1507,8 +1779,8 @@ class LidarGLView(LidarSceneMixin, QOpenGLWidget):
         gl.glEnable(GL_BLEND)
         if FLOOR_REFLECTION and self.preset != "eye":
             gl.glBlendFunc(GL_SRC_ALPHA, GL_ONE)
-            self._draw(GL_TRIANGLES, blocks, mirror, dim=REFLECTION_DIM)
-            self._draw(GL_POINTS, core, mirror, min_size=1.3, max_size=4.0, dim=REFLECTION_DIM)
+            self._draw(GL_TRIANGLES, blocks, mirror, dim=REFLECTION_DIM, key="blocks", fade=True)
+            self._draw(GL_POINTS, core, mirror, min_size=1.3, max_size=4.0, dim=REFLECTION_DIM, key="core")
             if show_robot:
                 gl.glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA)
                 self._draw_mesh(mirror, cam, dim=REFLECTION_DIM)
@@ -1527,18 +1799,20 @@ class LidarGLView(LidarSceneMixin, QOpenGLWidget):
             self._draw(GL_TRIANGLES, self._static["shadow"], mvp)
         self._draw(GL_TRIANGLES, self._static["blind"], mvp)
         self._draw(GL_LINES, self._static["blind_edge"], mvp)
-        self._draw(GL_TRIANGLES, self._static["cone"], mvp)
-        self._draw(GL_LINES, self._static["cone_edge"], mvp)
+        cone, cone_edge = self._cone_geometry()
+        self._draw(GL_TRIANGLES, cone, mvp, key="cone")
+        self._draw(GL_LINES, cone_edge, mvp, key="cone_edge")
         self._draw(GL_LINES, self._static["grid"], mvp)
-        self._draw(GL_TRIANGLES, proximity, mvp)
+        self._draw(GL_LINES, self._static["rings"], mvp)
+        self._draw(GL_TRIANGLES, proximity, mvp, key="proximity")
         if show_robot:
             self._draw(GL_LINES, self._static["robot_edge"], mvp)
 
         gl.glBlendFunc(GL_SRC_ALPHA, GL_ONE)
-        self._draw(GL_TRIANGLES, blocks, mvp)
-        self._draw(GL_LINES, block_edges, mvp)
-        self._draw(GL_POINTS, glow, mvp, round_points=True, min_size=4.0, max_size=26.0)
-        self._draw(GL_POINTS, core, mvp, round_points=False, min_size=1.3, max_size=4.0)
+        self._draw(GL_TRIANGLES, blocks, mvp, key="blocks", fade=True)
+        self._draw(GL_LINES, block_edges, mvp, key="block_edges", fade=True)
+        self._draw(GL_POINTS, glow, mvp, round_points=True, min_size=4.0, max_size=26.0, key="glow")
+        self._draw(GL_POINTS, core, mvp, round_points=False, min_size=1.3, max_size=4.0, key="core")
 
         gl.glDepthMask(True)
         gl.glDisable(GL_DEPTH_TEST)
@@ -1547,10 +1821,10 @@ class LidarGLView(LidarSceneMixin, QOpenGLWidget):
             t1 = time.perf_counter()
             try:
                 self._render_bloom([
-                    (GL_TRIANGLES, blocks, {"dim": 0.8}),
-                    (GL_LINES, block_edges, {}),
-                    (GL_POINTS, glow, {"round_points": True, "min_size": 4.0, "max_size": 26.0}),
-                    (GL_POINTS, core, {"min_size": 1.3, "max_size": 4.0}),
+                    (GL_TRIANGLES, blocks, {"dim": 0.8, "key": "blocks", "fade": True}),
+                    (GL_LINES, block_edges, {"key": "block_edges", "fade": True}),
+                    (GL_POINTS, glow, {"round_points": True, "min_size": 4.0, "max_size": 26.0, "key": "glow"}),
+                    (GL_POINTS, core, {"min_size": 1.3, "max_size": 4.0, "key": "core"}),
                 ], mvp, now)
             except Exception as e:
                 self.bloom_ok = False
@@ -1569,6 +1843,7 @@ class LidarGLView(LidarSceneMixin, QOpenGLWidget):
         self._last_frame = now
         self.frame_times.append(now)
         t_start = time.perf_counter()
+        self.advance_tracks(now, dt)
         cam = self._camera(now - self._start)
 
         painter = QPainter(self)
@@ -1589,6 +1864,7 @@ class LidarGLView(LidarSceneMixin, QOpenGLWidget):
         self._timed("beam", self._draw_focus_beam, painter, cam, now)
         self._timed("figures", self._draw_figures, painter, cam, dt)
         self._timed("pulse", self._draw_sensor_pulse, painter, cam, now)
+        self._timed("rings", self._draw_ring_labels, painter, cam)
         self._timed("overlay", self._draw_overlay, painter)
         painter.end()
         self._timings["total"] = self._timings.get("total", 0.0) + (time.perf_counter() - t_start)
@@ -1606,16 +1882,22 @@ class LidarScreen(BaseScreen):
         self._attention = {"state": None, "focus_id": None, "time": 0.0}
         self.subscribe("attention_state", self._on_attention_state)
         self.subscribe("lidar_status", self._on_lidar_status)
+        self.subscribe_while_visible("navigation", self._on_navigation)
+        self.subscribe("lidar_level_result", self._on_level_result)
+        self.subscribe("lidar_alert", self._on_lidar_alert)
+        self._last_yaw: Optional[float] = None
         self._live_frames: deque = deque(maxlen=LIVE_DETECT_FRAMES)
         self._last_live = 0.0
         self._lidar_status: Dict = {}
         self._streaming = False
         if self.websocket is not None:
             if hasattr(self.websocket, "register_binary_handler"):
-                self.websocket.register_binary_handler(FRAME_MAGIC, self._on_lidar_frame)
+                for magic in FRAME_MAGICS:
+                    self.websocket.register_binary_handler(magic, self._on_lidar_frame)
             self.websocket.connected.connect(self._on_reconnected)
         self._sim_start = time.monotonic()
         self._last_scan = 0.0
+        self._last_status_request = 0.0
         self._scan_times: deque = deque(maxlen=20)
 
         self.card = QFrame()
@@ -1647,6 +1929,11 @@ class LidarScreen(BaseScreen):
         self.view_button.setFixedSize(110, 26)
         self.view_button.setFont(px_font(12, bold=True))
 
+        self.level_button = QPushButton("LEVEL FLOOR")
+        self.level_button.setFixedSize(110, 26)
+        self.level_button.setFont(px_font(12, bold=True))
+        self.level_button.clicked.connect(self._level_floor)
+
         self.reset_button = QPushButton("RESET VIEW")
         self.reset_button.setFixedSize(110, 26)
         self.reset_button.setFont(px_font(12, bold=True))
@@ -1655,11 +1942,12 @@ class LidarScreen(BaseScreen):
         header.addStretch(1)
         header.addWidget(self.stats_label)
         header.addWidget(self.test_button)
+        header.addWidget(self.level_button)
         header.addWidget(self.view_button)
         header.addWidget(self.reset_button)
         self.view = self._make_view()
         self.reset_button.clicked.connect(lambda: self.view.reset_view())
-        self.view_button.clicked.connect(self._next_view)
+        self.view_button.clicked.connect(lambda: self._next_view(1))
         card_layout.addWidget(self.view, 1)
 
         self.header_widget = QWidget(self.card)
@@ -1689,12 +1977,26 @@ class LidarScreen(BaseScreen):
         self._attention = {"state": message.get("state"), "focus_id": message.get("focus_id"),
                            "time": time.monotonic()}
 
-    def _next_view(self):
-        self.view_button.setText(f"VIEW: {self.view.next_view().upper()}")
+    def _next_view(self, step: int = 1):
+        self.view_button.setText(f"VIEW: {self.view.next_view(step).upper()}")
+
+    def _on_navigation(self, msg: Dict):
+        """D-pad: left/right change view, up/down zoom, select resets the view."""
+        action = msg.get("action")
+        if action == "left":
+            self._next_view(-1)
+        elif action == "right":
+            self._next_view(1)
+        elif action == "up":
+            self.view.zoom(DPAD_ZOOM_STEP)
+        elif action == "down":
+            self.view.zoom(1.0 / DPAD_ZOOM_STEP)
+        elif action == "select":
+            self.view.reset_view()
 
     def _focus_track(self, now: float) -> Optional[int]:
         """Lidar track WALL-E is paying attention to, matched by bearing from the camera."""
-        tracks = self.view.tracks
+        tracks = {t.id: t for t in self.view.visible_tracks(now)}
         if not tracks:
             return None
         if self.test_button.isChecked():
@@ -1709,10 +2011,10 @@ class LidarScreen(BaseScreen):
         person = next((p for p in (people or []) if p.get("id") == att["focus_id"]), None)
         if person is None:
             return None
-        bearing = math.radians((person["cx"] - 0.5) * CAMERA_HFOV_DEG)
+        bearing = math.radians(self.view.head_pan_deg + (person["cx"] - 0.5) * CAMERA_HFOV_DEG)
         best, best_diff = None, math.radians(ATTENTION_MATCH_DEG)
         for t in tracks.values():
-            diff = abs(math.atan2(t.centre[0] - SENSOR_POS[0], t.centre[1] - SENSOR_POS[1]) - bearing)
+            diff = abs(math.atan2(t.centre[0] - HEAD_POS[0], t.centre[1] - HEAD_POS[1]) - bearing)
             if diff < best_diff:
                 best, best_diff = t.id, diff
         return best
@@ -1731,7 +2033,8 @@ class LidarScreen(BaseScreen):
             return
         new = LidarView()
         for attr in ("scans", "voxels", "tracks", "_next_track", "simulated", "last_scan_time", "preset", "target",
-                     "yaw_offset", "pitch", "distance", "auto_sway", "_yaw", "focus_track", "proximity"):
+                     "yaw_offset", "pitch", "distance", "auto_sway", "_yaw", "focus_track", "proximity", "nearest_object",
+                     "empty_message", "scan_version", "sensor_pos", "head_pan_deg", "notice"):
             setattr(new, attr, getattr(old, attr))
         self.card_layout.replaceWidget(old, new)
         old.hide()
@@ -1746,12 +2049,20 @@ class LidarScreen(BaseScreen):
         self.stats_label.setStyleSheet("color: #9e9e9e; border: none; background: transparent;")
         self.test_button.setStyleSheet(button_style(checked_fill=primary))
         self.reset_button.setStyleSheet(button_style())
+        self.level_button.setStyleSheet(button_style())
         self.view_button.setStyleSheet(button_style())
 
     def _on_test_toggled(self, checked: bool):
         self._scan_times.clear()
         self._live_frames.clear()
         self.view.clear()
+        self._last_yaw = None
+        self.view.head_pan_deg = 0.0
+        self.level_button.setEnabled(not checked)
+        if checked:
+            self.view.set_sensor_pos(SENSOR_POS)
+        elif (self._lidar_status.get("mount") or {}).get("position_m"):
+            self.view.set_sensor_pos(self._lidar_status["mount"]["position_m"])
         if checked:
             self._sim_start = time.monotonic()
             self._last_scan = 0.0
@@ -1775,8 +2086,38 @@ class LidarScreen(BaseScreen):
         self._streaming = False
         self._set_stream(self.isVisible() and not self.test_button.isChecked(), force=True)
 
+    def _level_floor(self):
+        """Ask the backend to measure the mount tilt and height from the floor and save them."""
+        if self.send_websocket_message("lidar_level_floor"):
+            self.level_button.setEnabled(False)
+            self.view.show_notice("LEVELLING - KEEP THE FLOOR AHEAD CLEAR", PALETTE["accent"])
+            QTimer.singleShot(5000, lambda: self.level_button.setEnabled(not self.test_button.isChecked()))
+
+    def _on_level_result(self, message: Dict):
+        self.level_button.setEnabled(not self.test_button.isChecked())
+        if message.get("ok"):
+            self.view.show_notice(f"FLOOR LEVELLED  ·  {message.get('corrected_deg', 0):.1f}° CORRECTED  ·  "
+                                  f"HEIGHT {message.get('height_m', 0):.2f} m", PALETTE["person"])
+        else:
+            self.view.show_notice(f"NOT LEVELLED: {message.get('error', 'unknown error')}".upper(), PALETTE["unknown"])
+
+    def _on_lidar_alert(self, message: Dict):
+        if message.get("kind") == "tilt":
+            level = message.get("level")
+            if level == "ok":
+                self.view.show_notice("BODY LEVEL AGAIN", PALETTE["person"])
+            else:
+                colour = BLIND_DANGER if level == "failsafe" else PALETTE["unknown"]
+                suffix = "  ·  FAILSAFE" if level == "failsafe" else ""
+                self.view.show_notice(f"TILTED {message.get('tilt_deg', 0):.0f}°{suffix}", colour)
+        elif message.get("kind") == "bump":
+            self.view.show_notice(f"BUMP  ·  {message.get('jolt_g', 0):.1f} g", PALETTE["unknown"])
+
     def _on_lidar_status(self, message: Dict):
         self._lidar_status = message
+        mount = message.get("mount") or {}
+        if mount.get("position_m") and not self.test_button.isChecked():
+            self.view.set_sensor_pos(mount["position_m"])
         if not self.test_button.isChecked() and time.monotonic() - self._last_live > LIVE_TIMEOUT_S:
             self._show_lidar_status()
 
@@ -1791,11 +2132,34 @@ class LidarScreen(BaseScreen):
         else:
             self.stats_label.setText("Lidar not connected")
 
+    def _poll_lidar_status(self, now: float):
+        """Refresh the lidar status every couple of seconds while no live data is arriving."""
+        if now - self._last_status_request < STATUS_POLL_S:
+            return
+        self._last_status_request = now
+        if self.websocket is not None and self.websocket.is_connected():
+            self.send_websocket_message("get_lidar_status")
+
+    def _empty_message(self):
+        """Headline and hint for the empty view, from the backend and lidar status."""
+        test_hint = "or press TEST DATA to preview a simulated scene"
+        if self.websocket is None or not self.websocket.is_connected():
+            return ("BACKEND DISCONNECTED", f"The view returns when the robot reconnects, {test_hint}")
+        st = self._lidar_status
+        if not st:
+            return ("WAITING FOR LIDAR STATUS", f"Asking the backend about the lidar, {test_hint}")
+        if not st.get("enabled", True):
+            return ("LIDAR DISABLED", f"Enable the lidar in the backend hardware config, {test_hint}")
+        if st.get("connected"):
+            return ("WAITING FOR LIDAR DATA", "The lidar is connected and the first scan should appear shortly")
+        return ("NO LIDAR CONNECTED", f"Check the L2's power and Ethernet cable, {test_hint}")
+
     def _camera_bearings(self) -> Optional[List[float]]:
         cam = self.camera_source
         if cam is None or not getattr(cam, "tracking_enabled", False):
             return None
-        return [(p["cx"] - 0.5) * CAMERA_HFOV_DEG for p in (getattr(cam, "_last_people", None) or []) if "cx" in p]
+        pan = self.view.head_pan_deg
+        return [pan + (p["cx"] - 0.5) * CAMERA_HFOV_DEG for p in (getattr(cam, "_last_people", None) or []) if "cx" in p]
 
     def _on_lidar_frame(self, data: bytes):
         if self.test_button.isChecked() or not self.isVisible():
@@ -1807,7 +2171,19 @@ class LidarScreen(BaseScreen):
             return
         if decoded is None:
             return
-        _, _, points = decoded
+        _, _, points, extras = decoded
+        if "head" in extras:
+            self.view.head_pan_deg = extras["head"][0]
+        if "yaw" in extras:
+            if self._last_yaw is not None:
+                delta = (extras["yaw"] - self._last_yaw + math.pi) % (2 * math.pi) - math.pi
+                self.view.apply_yaw(delta)
+                turned = np.array([[math.cos(-delta), -math.sin(-delta)], [math.sin(-delta), math.cos(-delta)]])
+                for i, frame in enumerate(self._live_frames):
+                    frame = frame.copy()
+                    frame[:, :2] = frame[:, :2] @ turned.T
+                    self._live_frames[i] = frame
+            self._last_yaw = extras["yaw"]
         now = time.monotonic()
         self._last_live = now
         self._live_frames.append(points)
@@ -1820,7 +2196,11 @@ class LidarScreen(BaseScreen):
         now = time.monotonic()
         if self.test_button.isChecked() and now - self._last_scan >= SCAN_INTERVAL_S:
             self._last_scan = now
-            points, detections = self.simulator.scan(now - self._sim_start)
+            points, truth = self.simulator.scan(now - self._sim_start)
+            self._live_frames.append(points)
+            bearings = [math.degrees(math.atan2((d["box"][0] + d["box"][2]) / 2, (d["box"][1] + d["box"][3]) / 2))
+                        for d in truth if d.get("label") == "PERSON"]
+            detections = detect_people(np.concatenate(self._live_frames), bearings)
             self.view.set_scan(points, detections, simulated=True)
             self._scan_times.append(now)
             self._update_stats(len(points), self.view.tracked_count())
@@ -1830,17 +2210,24 @@ class LidarScreen(BaseScreen):
             self._scan_times.clear()
             self.view.clear()
             self._show_lidar_status()
+        if not self.test_button.isChecked() and not self._last_live:
+            self._poll_lidar_status(now)
+            self.view.empty_message = self._empty_message()
         self.view.set_focus(self._focus_track(now))
         self.view.update()
 
     def _update_stats(self, n_points: int, n_people: int):
-        rate = 0.0
-        if len(self._scan_times) > 1:
-            span = self._scan_times[-1] - self._scan_times[0]
-            rate = (len(self._scan_times) - 1) / span if span > 0 else 0.0
-        source = "TEST" if self.test_button.isChecked() else f"LIVE {self._lidar_status.get('lidar_ip', '')}".strip()
-        self.stats_label.setText(f"{source}  ·  {n_points:,} points  ·  {rate:.0f} Hz  ·  {n_people} tracked  ·  "
-                                 f"{self.view.fps():.0f} fps")
+        closest = self._closest_text()
+        self.stats_label.setText(f"{n_people} tracked  ·  {closest}{self.view.fps():.0f} fps")
+
+    def _closest_text(self) -> str:
+        """Closest object or person, measured from WALL-E's centre like the figure labels."""
+        obj, person = self.view.nearest_object, self.view.nearest_person()
+        if person is not None and (obj is None or person <= obj):
+            return f"closest: person {person:.1f} m  ·  "
+        if obj is not None:
+            return f"closest: object {obj:.1f} m  ·  "
+        return ""
 
     def showEvent(self, event):
         super().showEvent(event)
@@ -1858,7 +2245,8 @@ class LidarScreen(BaseScreen):
         self.frame_timer.stop()
         self._set_stream(False)
         if self.websocket is not None and hasattr(self.websocket, "unregister_binary_handler"):
-            self.websocket.unregister_binary_handler(FRAME_MAGIC, self._on_lidar_frame)
+            for magic in FRAME_MAGICS:
+                self.websocket.unregister_binary_handler(magic, self._on_lidar_frame)
         try:
             theme_manager.unregister_callback(self._apply_styles)
         except Exception:

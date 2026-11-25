@@ -15,42 +15,138 @@ from typing import Dict, List, Optional, Tuple
 
 import numpy as np
 
-FRAME_MAGIC = b"LDR1"
-FRAME_HEADER = struct.Struct("<4sIdIH2x")   # magic, seq, stamp, point count, flags
+FRAME_HEADER_V1 = struct.Struct("<4sIdIH2x")   # magic, seq, stamp, point count, flags
+# magic, seq, stamp, point count, flags, reserved, body yaw (rad), head pan (deg), head tilt (-1..1)
+FRAME_HEADER_V2 = struct.Struct("<4sIdIHHfff")
+FRAME_MAGICS = {b"LDR1": FRAME_HEADER_V1, b"LDR2": FRAME_HEADER_V2}
 FLAG_ZLIB = 1
+FLAG_YAW = 2
+FLAG_HEAD = 4
 
 CELL_M = 0.15
 MIN_Z_M = 0.05
 MAX_Z_M = 2.6
-PERSON_MIN_HEIGHT_M = 1.0
-PERSON_MAX_HEIGHT_M = 2.1
+PERSON_MIN_HEIGHT_M = 0.7
+PERSON_MAX_HEIGHT_M = 2.4
 PERSON_MIN_WIDTH_M = 0.15
 PERSON_MAX_WIDTH_M = 0.9
 PERSON_MAX_FOOT_Z_M = 0.6
 PERSON_MIN_POINTS = 6
+# A head is a cell at least this much higher than the cells around it, which
+# lets a group standing shoulder to shoulder be split into separate people
+HEAD_PROMINENCE_M = 0.12
+HEAD_RING_M = (0.3, 0.6)
+HEAD_SEPARATION_M = 0.4
+HEAD_CLAIM_M = 0.5
+# Splitting needs dense returns, so only clusters this close are split
+SPLIT_RANGE_M = 5.0
+# Only a person's head reaches within HEAD_BAND_M of their top; a wall, box or
+# partly hidden panel has a whole ridge of cells at its top height
+HEAD_BAND_M = 0.2
+HEAD_MAX_CELLS = 5
+# Clusters shorter than this could be a child, but also a bin or table, so the
+# screen only shows them as people once they move or the camera confirms them
+SHORT_PERSON_M = 1.2
+
+try:
+    from scipy import ndimage as _ndimage
+except Exception:
+    _ndimage = None
 
 
-def decode_frame(data: bytes) -> Optional[Tuple[int, float, np.ndarray]]:
-    """(sequence, timestamp, points Nx3 in metres) from one binary frame, or None if it isn't one."""
-    if len(data) < FRAME_HEADER.size:
+def decode_frame(data: bytes) -> Optional[Tuple[int, float, np.ndarray, Dict]]:
+    """(sequence, timestamp, points Nx3 in metres, extras) from one binary frame, or None if it isn't one.
+    extras holds "yaw" (body heading, radians) and "head" ((pan degrees, tilt -1..1)) when the frame has them."""
+    header = FRAME_MAGICS.get(bytes(data[:4]))
+    if header is None or len(data) < header.size:
         return None
-    magic, seq, stamp, count, flags = FRAME_HEADER.unpack_from(data)
-    if magic != FRAME_MAGIC:
-        return None
-    payload = data[FRAME_HEADER.size:]
+    fields = header.unpack_from(data)
+    seq, stamp, count, flags = fields[1], fields[2], fields[3], fields[4]
+    extras: Dict = {}
+    if header is FRAME_HEADER_V2:
+        yaw, pan, tilt = fields[6], fields[7], fields[8]
+        if flags & FLAG_YAW:
+            extras["yaw"] = float(yaw)
+        if flags & FLAG_HEAD:
+            extras["head"] = (float(pan), float(tilt))
+    payload = data[header.size:]
     if flags & FLAG_ZLIB:
         payload = zlib.decompress(payload)
     pts = np.frombuffer(payload, dtype="<i2", count=count * 3).reshape(-1, 3).astype(np.float32) / 1000.0
-    return seq, stamp, pts
+    return seq, stamp, pts, extras
+
+
+def _components(keys: np.ndarray) -> np.ndarray:
+    """Label 8-connected groups of occupied grid cells; returns a component id per cell."""
+    if _ndimage is not None:
+        origin = keys.min(axis=0)
+        ix = keys - origin
+        grid = np.zeros(ix.max(axis=0) + 1, dtype=bool)
+        grid[ix[:, 0], ix[:, 1]] = True
+        labels, _ = _ndimage.label(grid, structure=np.ones((3, 3), dtype=bool))
+        return labels[ix[:, 0], ix[:, 1]] - 1
+
+    index = {(int(k[0]), int(k[1])): i for i, k in enumerate(keys)}
+    comp = np.full(len(keys), -1, dtype=np.int64)
+    next_id = 0
+    for start in range(len(keys)):
+        if comp[start] >= 0:
+            continue
+        comp[start] = next_id
+        stack = [start]
+        while stack:
+            i = stack.pop()
+            kx, ky = int(keys[i][0]), int(keys[i][1])
+            for dx in (-1, 0, 1):
+                for dy in (-1, 0, 1):
+                    j = index.get((kx + dx, ky + dy))
+                    if j is not None and comp[j] < 0:
+                        comp[j] = next_id
+                        stack.append(j)
+        next_id += 1
+    return comp
+
+
+def _split_heads(cells: np.ndarray, centres: np.ndarray, zmax: np.ndarray) -> List[np.ndarray]:
+    """Split one cluster into a group per head when it holds two or more people."""
+    if len(cells) < 4 or zmax[cells].max() > PERSON_MAX_HEIGHT_M:
+        return [cells]
+    if np.linalg.norm(centres[cells].mean(axis=0)) > SPLIT_RANGE_M:
+        return [cells]
+    order = cells[np.argsort(-zmax[cells])]
+    heads = []
+    for c in order:
+        z = zmax[c]
+        if z < PERSON_MIN_HEIGHT_M:
+            break
+        if z > PERSON_MAX_HEIGHT_M:
+            continue
+        d = np.linalg.norm(centres[cells] - centres[c], axis=1)
+        if (zmax[cells[d < HEAD_SEPARATION_M]] > z).any():
+            continue
+        ring = cells[(d >= HEAD_RING_M[0]) & (d <= HEAD_RING_M[1])]
+        if len(ring) and z - zmax[ring].mean() < HEAD_PROMINENCE_M:
+            continue
+        if any(np.linalg.norm(centres[c] - centres[h]) < HEAD_SEPARATION_M for h in heads):
+            continue
+        heads.append(c)
+    if len(heads) < 2:
+        return [cells]
+    d = np.linalg.norm(centres[cells][:, None, :] - centres[np.array(heads)][None, :, :], axis=2)
+    owner = d.argmin(axis=1)
+    near = d.min(axis=1) <= HEAD_CLAIM_M
+    return [cells[(owner == k) & near] for k in range(len(heads))]
 
 
 def detect_people(points: np.ndarray, bearings_deg: Optional[List[float]] = None,
                   match_deg: float = 12.0) -> List[Dict]:
-    """Person-shaped clusters: narrow, 1.0-2.1 m tall columns that reach the floor.
+    """Person-shaped clusters: narrow, 0.7-2.4 m tall columns that reach the floor.
 
-    Clusters are labelled PERSON when a camera person lies within match_deg of
-    their bearing, otherwise UNKNOWN. A person standing against a wall merges
-    with it and is not reported.
+    A cluster with two or more distinct heads is split into one detection per
+    head. Clusters under SHORT_PERSON_M are marked "short" so the caller can
+    hold them back until they move. Clusters are labelled PERSON when a camera person lies within
+    match_deg of their bearing, otherwise UNKNOWN. A person standing against a
+    wall merges with it and is not reported.
     """
     if points is None or len(points) == 0:
         return []
@@ -65,47 +161,43 @@ def detect_people(points: np.ndarray, bearings_deg: Optional[List[float]] = None
     zmin = np.full(len(keys), np.inf)
     np.maximum.at(zmax, inverse, pts[:, 2])
     np.minimum.at(zmin, inverse, pts[:, 2])
+    sums = np.zeros((len(keys), 2))
+    np.add.at(sums, inverse, pts[:, :2])
+    centres = (keys + 0.5) * CELL_M
 
-    index = {(int(k[0]), int(k[1])): i for i, k in enumerate(keys)}
-    seen = np.zeros(len(keys), dtype=bool)
+    comp_of = _components(keys)
+    order = np.argsort(comp_of, kind="stable")
+    bounds = np.flatnonzero(np.diff(comp_of[order])) + 1
     detections = []
-    for start in range(len(keys)):
-        if seen[start]:
-            continue
-        component, stack = [], [start]
-        seen[start] = True
-        while stack:
-            i = stack.pop()
-            component.append(i)
-            kx, ky = int(keys[i][0]), int(keys[i][1])
-            for dx in (-1, 0, 1):
-                for dy in (-1, 0, 1):
-                    j = index.get((kx + dx, ky + dy))
-                    if j is not None and not seen[j]:
-                        seen[j] = True
-                        stack.append(j)
+    for group in np.split(order, bounds):
+        for comp in _split_heads(group, centres, zmax):
+            if len(comp) == 0:
+                continue
+            cx0, cy0 = keys[comp, 0].min() * CELL_M, keys[comp, 1].min() * CELL_M
+            cx1, cy1 = (keys[comp, 0].max() + 1) * CELL_M, (keys[comp, 1].max() + 1) * CELL_M
+            width = max(cx1 - cx0, cy1 - cy0)
+            top = float(zmax[comp].max())
+            if not (PERSON_MIN_WIDTH_M <= width <= PERSON_MAX_WIDTH_M):
+                continue
+            if not (PERSON_MIN_HEIGHT_M <= top <= PERSON_MAX_HEIGHT_M):
+                continue
+            n = counts[comp].sum()
+            if zmin[comp].min() > PERSON_MAX_FOOT_Z_M or n < PERSON_MIN_POINTS:
+                continue
+            if top >= SHORT_PERSON_M and np.count_nonzero(zmax[comp] >= top - HEAD_BAND_M) > HEAD_MAX_CELLS:
+                continue
 
-        comp = np.array(component)
-        cx0, cy0 = keys[comp, 0].min() * CELL_M, keys[comp, 1].min() * CELL_M
-        cx1, cy1 = (keys[comp, 0].max() + 1) * CELL_M, (keys[comp, 1].max() + 1) * CELL_M
-        width = max(cx1 - cx0, cy1 - cy0)
-        top = float(zmax[comp].max())
-        if not (PERSON_MIN_WIDTH_M <= width <= PERSON_MAX_WIDTH_M):
-            continue
-        if not (PERSON_MIN_HEIGHT_M <= top <= PERSON_MAX_HEIGHT_M):
-            continue
-        if zmin[comp].min() > PERSON_MAX_FOOT_Z_M or counts[comp].sum() < PERSON_MIN_POINTS:
-            continue
-
-        cx, cy = (cx0 + cx1) / 2, (cy0 + cy1) / 2
-        label = "UNKNOWN"
-        if bearings_deg:
-            bearing = math.degrees(math.atan2(cx, cy))
-            if min(abs(bearing - b) for b in bearings_deg) <= match_deg:
-                label = "PERSON"
-        detections.append({
-            "box": (cx0, cy0, cx1, cy1, top),
-            "distance": math.hypot(cx, cy),
-            "label": label,
-        })
+            cx, cy = sums[comp].sum(axis=0) / n
+            label = "UNKNOWN"
+            if bearings_deg:
+                bearing = math.degrees(math.atan2(cx, cy))
+                if min(abs(bearing - b) for b in bearings_deg) <= match_deg:
+                    label = "PERSON"
+            detections.append({
+                "box": (cx0, cy0, cx1, cy1, top),
+                "centre": (float(cx), float(cy)),
+                "distance": math.hypot(cx, cy),
+                "label": label,
+                "short": top < SHORT_PERSON_M,
+            })
     return detections
