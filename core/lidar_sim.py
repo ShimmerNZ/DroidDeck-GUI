@@ -7,7 +7,15 @@ Raycasts a convention-hall corner the way a forward-facing Unitree L2 sees it,
 then thins the points to one per 5 cm cube as the backend does before
 streaming, so the Lidar screen can be developed and demonstrated without
 hardware and looks the same as it will with the real sensor.
-Coordinates are metres in the robot frame: x right, y forward, z up.
+
+WALL-E follows a repeating drive cycle: parked, driving forward, turning on
+the spot and driving back. Each ray is cast from where he was at that moment
+within the scan and reported relative to the sensor at that same moment, as
+the real sensor does, so turns smear points the way they will without
+de-skewing.
+Points and detections are metres in the robot frame: x right, y forward, z up.
+The room itself is defined in a fixed world frame with WALL-E starting at the
+origin facing +y.
 """
 
 import math
@@ -21,6 +29,23 @@ DOME_HALF_ANGLE_DEG = 96.0
 CAMERA_HALF_FOV_DEG = 35.0
 CAMERA_MAX_RANGE = 9.0
 THIN_VOXEL_M = 0.05
+SCAN_DURATION_S = 0.1
+
+# Drive cycle segments: (seconds, forward speed m/s, turn rate deg/s, left positive).
+# The cycle ends back where it started, facing the same way.
+DRIVE_CYCLE = [
+    (5.0, 0.0, 0.0),
+    (3.0, 0.4, 0.0),
+    (1.0, 0.0, 0.0),
+    (4.0, 0.0, 45.0),
+    (3.0, 0.4, 0.0),
+    (4.0, 0.0, 45.0),
+    (2.0, 0.0, 0.0),
+    (2.0, 0.0, -45.0),
+    (1.0, 0.0, 0.0),
+    (2.0, 0.0, 45.0),
+    (3.0, 0.0, 0.0),
+]
 
 STATIC_BOXES = [
     ((-7.2, -4.0, 0.0), (-7.0, 10.0, 3.0)),
@@ -46,6 +71,35 @@ PATHS = [
     {"a": (-6.0, 2.5), "b": (-3.0, -3.0), "v": 0.5},
     {"c": (1.6, 5.6), "r": 1.3, "v": 0.5},
 ]
+
+
+def _cycle_starts():
+    """Pose (x, y, yaw) and time at the start of each drive cycle segment."""
+    starts, x, y, yaw, t = [], 0.0, 0.0, 0.0, 0.0
+    for seconds, v, w in DRIVE_CYCLE:
+        starts.append((t, x, y, yaw))
+        x -= math.sin(yaw) * v * seconds
+        y += math.cos(yaw) * v * seconds
+        yaw += math.radians(w) * seconds
+        t += seconds
+    return starts, t
+
+
+_CYCLE_STARTS, CYCLE_S = _cycle_starts()
+
+
+def robot_pose(t):
+    """WALL-E's world pose at time(s) t: arrays of x, y and yaw (radians, left positive)."""
+    t = np.mod(np.asarray(t, dtype=np.float64), CYCLE_S)
+    times = np.array([st[0] for st in _CYCLE_STARTS])
+    seg = np.searchsorted(times, t, side="right") - 1
+    seg_t = t - times[seg]
+    sx = np.array([st[1] for st in _CYCLE_STARTS])[seg]
+    sy = np.array([st[2] for st in _CYCLE_STARTS])[seg]
+    syaw = np.array([st[3] for st in _CYCLE_STARTS])[seg]
+    v = np.array([c[1] for c in DRIVE_CYCLE])[seg]
+    w = np.radians(np.array([c[2] for c in DRIVE_CYCLE]))[seg]
+    return sx - np.sin(syaw) * v * seg_t, sy + np.cos(syaw) * v * seg_t, syaw + w * seg_t
 
 
 def _ray_boxes(o, d, boxes):
@@ -74,17 +128,17 @@ def _ray_cylinders(o, d, cylinders):
     best = np.full(len(d), np.inf)
     a = d[:, 0] ** 2 + d[:, 1] ** 2
     for cx, cy, r, z0, z1 in cylinders:
-        ox, oy = o[0] - cx, o[1] - cy
+        ox, oy = o[..., 0] - cx, o[..., 1] - cy
         b = 2 * (ox * d[:, 0] + oy * d[:, 1])
         c = ox * ox + oy * oy - r * r
         disc = b * b - 4 * a * c
         with np.errstate(invalid="ignore", divide="ignore"):
             t = (-b - np.sqrt(np.maximum(disc, 0))) / (2 * a)
-        z = o[2] + t * d[:, 2]
+        z = o[..., 2] + t * d[:, 2]
         side = (disc >= 0) & (a > 1e-12) & (t > 1e-4) & (z >= z0) & (z <= z1)
         best = np.where(side & (t < best), t, best)
         with np.errstate(divide="ignore", invalid="ignore"):
-            tc = (z1 - o[2]) / d[:, 2]
+            tc = (z1 - o[..., 2]) / d[:, 2]
         px, py = ox + tc * d[:, 0], oy + tc * d[:, 1]
         cap = (tc > 1e-4) & (px * px + py * py <= r * r)
         best = np.where(cap & (tc < best), tc, best)
@@ -96,6 +150,7 @@ class LidarSimulator:
 
     def __init__(self):
         self._jitter = 0.0
+        self.yaw = 0.0
 
     def _people(self, t: float) -> List[Dict]:
         people = []
@@ -139,27 +194,38 @@ class LidarSimulator:
         return np.concatenate(dirs)
 
     def scan(self, t: float) -> Tuple[np.ndarray, List[Dict]]:
-        """Return (points Nx3, detections) for time t in seconds."""
-        d = self._rays()
-        o = SENSOR_POS
+        """Return (points Nx3, detections) in the robot frame for the scan ending at time t (seconds).
+        self.yaw is WALL-E's heading at that moment, as the lidar's IMU would report it."""
+        d_robot = self._rays()
+        n = len(d_robot)
+        ray_t = t - SCAN_DURATION_S + SCAN_DURATION_S * (np.arange(n) + 0.5) / n
+        rx, ry, ryaw = robot_pose(ray_t)
+        c, s_ = np.cos(ryaw), np.sin(ryaw)
+        o = np.stack([rx + c * SENSOR_POS[0] - s_ * SENSOR_POS[1],
+                      ry + s_ * SENSOR_POS[0] + c * SENSOR_POS[1],
+                      np.full(n, SENSOR_POS[2])], axis=1)
+        d = np.stack([c * d_robot[:, 0] - s_ * d_robot[:, 1],
+                      s_ * d_robot[:, 0] + c * d_robot[:, 1],
+                      d_robot[:, 2]], axis=1)
         people = self._people(t)
 
         best = np.minimum(_ray_boxes(o, d, STATIC_BOXES), _ray_cylinders(o, d, STATIC_CYLINDERS))
-        owner = np.full(len(d), -1)
+        owner = np.full(n, -1)
         for i, person in enumerate(people):
             tp = _ray_cylinders(o, d, person["cylinders"])
             closer = tp < best
             best = np.where(closer, tp, best)
             owner = np.where(closer, i, owner)
         with np.errstate(divide="ignore", invalid="ignore"):
-            tf = np.where(d[:, 2] < -1e-6, -o[2] / d[:, 2], np.inf)
+            tf = np.where(d[:, 2] < -1e-6, -o[:, 2] / d[:, 2], np.inf)
         floor_closer = tf < best
         best = np.where(floor_closer, tf, best)
         owner = np.where(floor_closer, -1, owner)
 
         keep = (best < MAX_RANGE) & (best > 0.05)
-        points = o + d[keep] * best[keep, None]
+        points = SENSOR_POS + d_robot[keep] * best[keep, None]
         owner = owner[keep]
+        self.yaw = float(robot_pose(t)[2])
         if len(points):
             _, first = np.unique(np.floor(points / THIN_VOXEL_M).astype(np.int32), axis=0, return_index=True)
             first = np.sort(first)

@@ -2132,6 +2132,19 @@ class LidarScreen(BaseScreen):
         else:
             self.stats_label.setText("Lidar not connected")
 
+    def _apply_body_yaw(self, yaw: float):
+        """Turn remembered scans by the body's turn since the last frame, so the room stays put
+        when WALL-E turns. Driving forward or back is not compensated."""
+        if self._last_yaw is not None:
+            delta = (yaw - self._last_yaw + math.pi) % (2 * math.pi) - math.pi
+            self.view.apply_yaw(delta)
+            turned = np.array([[math.cos(-delta), -math.sin(-delta)], [math.sin(-delta), math.cos(-delta)]])
+            for i, frame in enumerate(self._live_frames):
+                frame = frame.copy()
+                frame[:, :2] = frame[:, :2] @ turned.T
+                self._live_frames[i] = frame
+        self._last_yaw = yaw
+
     def _poll_lidar_status(self, now: float):
         """Refresh the lidar status every couple of seconds while no live data is arriving."""
         if now - self._last_status_request < STATUS_POLL_S:
@@ -2175,15 +2188,7 @@ class LidarScreen(BaseScreen):
         if "head" in extras:
             self.view.head_pan_deg = extras["head"][0]
         if "yaw" in extras:
-            if self._last_yaw is not None:
-                delta = (extras["yaw"] - self._last_yaw + math.pi) % (2 * math.pi) - math.pi
-                self.view.apply_yaw(delta)
-                turned = np.array([[math.cos(-delta), -math.sin(-delta)], [math.sin(-delta), math.cos(-delta)]])
-                for i, frame in enumerate(self._live_frames):
-                    frame = frame.copy()
-                    frame[:, :2] = frame[:, :2] @ turned.T
-                    self._live_frames[i] = frame
-            self._last_yaw = extras["yaw"]
+            self._apply_body_yaw(extras["yaw"])
         now = time.monotonic()
         self._last_live = now
         self._live_frames.append(points)
@@ -2197,6 +2202,7 @@ class LidarScreen(BaseScreen):
         if self.test_button.isChecked() and now - self._last_scan >= SCAN_INTERVAL_S:
             self._last_scan = now
             points, truth = self.simulator.scan(now - self._sim_start)
+            self._apply_body_yaw(self.simulator.yaw)
             self._live_frames.append(points)
             bearings = [math.degrees(math.atan2((d["box"][0] + d["box"][2]) / 2, (d["box"][1] + d["box"][3]) / 2))
                         for d in truth if d.get("label") == "PERSON"]
