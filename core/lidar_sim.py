@@ -102,6 +102,14 @@ def robot_pose(t):
     return sx - np.sin(syaw) * v * seg_t, sy + np.cos(syaw) * v * seg_t, syaw + w * seg_t
 
 
+def robot_parked(t: float) -> bool:
+    """True while the drive cycle has WALL-E standing still (no driving and no turning)."""
+    t = float(np.mod(t, CYCLE_S))
+    seg = int(np.searchsorted([st[0] for st in _CYCLE_STARTS], t, side="right") - 1)
+    _, v, w = DRIVE_CYCLE[seg]
+    return v == 0.0 and w == 0.0
+
+
 def _ray_boxes(o, d, boxes):
     """Distance along each ray to the nearest of the boxes (inf if none)."""
     best = np.full(len(d), np.inf)
@@ -192,6 +200,10 @@ class LidarSimulator:
             row = np.stack([np.sin(az) * ce, np.cos(az) * ce, np.full(n_az, se)], axis=1)
             dirs.append(row[row[:, 1] >= min_y])
         return np.concatenate(dirs)
+
+    @staticmethod
+    def parked(t: float) -> bool:
+        return robot_parked(t)
 
     def scan(self, t: float) -> Tuple[np.ndarray, List[Dict]]:
         """Return (points Nx3, detections) in the robot frame for the scan ending at time t (seconds).

@@ -4,7 +4,7 @@
 WALL-E Control System - 3D Lidar Surroundings Screen
 
 Shows the point cloud from the forward-facing Unitree L2 as a 3D scene with
-WALL-E in the middle. Static returns are drawn as glowing blocks, the floor as
+WALL-E in the middle. Static returns are drawn as glowing dots that grow with distance, the floor as
 points, and tracked people as walking figures with trails and labels. TEST
 DATA feeds the view from a simulated scene so it can be checked without the
 robot.
@@ -76,10 +76,17 @@ NOTICE_SECONDS = 5.0
 STATUS_POLL_S = 2.0
 
 FLOOR_HEIGHT = 0.06
-VOXEL_SIZE = 0.1
-VOXEL_GAP = 0.1
+DOT_MIN_M = 0.03
+DOT_PER_M = 0.033
+DOT_MAX_M = 0.3
+DOT_LEVEL_RATIO = 1.12
+DOT_FILL = 0.85
+DOT_ALPHA = 0.6
+DOT_MAX_PX = 48.0
 CEILING_HIDE_M = 2.2
 VOXEL_LIFETIME_S = 1.5
+PARKED_LIFETIME_S = 20.0
+PARKED_SETTLE_S = 1.0
 FOG_NEAR_M = 2.5
 FOG_RANGE_M = 13.0
 FOG_FLOOR = 0.28
@@ -240,6 +247,65 @@ def _mix_fog(rgb: np.ndarray, k: np.ndarray) -> np.ndarray:
     return fog + (rgb - fog) * k[..., None]
 
 
+def _dot_cells(pts: np.ndarray) -> np.ndarray:
+    """Unique (level, ix, iy, iz) cells for points. A cell's size grows with distance from the robot,
+    from DOT_MIN_M up close to DOT_MAX_M far away, in steps of DOT_LEVEL_RATIO."""
+    size = np.clip(np.hypot(pts[:, 0], pts[:, 1]) * DOT_PER_M, DOT_MIN_M, DOT_MAX_M)
+    level = np.round(np.log(size) / math.log(DOT_LEVEL_RATIO))
+    idx = np.floor(pts / (DOT_LEVEL_RATIO ** level)[:, None])
+    return np.unique(np.column_stack([level, idx]).astype(np.int32), axis=0)
+
+
+def _dot_centres(keys: np.ndarray):
+    """Centres and cell sizes for (level, ix, iy, iz) cells."""
+    cell = DOT_LEVEL_RATIO ** keys[:, 0].astype(np.float64)
+    return (keys[:, 1:].astype(np.float64) + 0.5) * cell[:, None], cell
+
+
+class DotStore:
+    """Room dot cells (level, ix, iy, iz) with the time each was last seen, held in numpy arrays
+    so a long parked history stays quick to update and draw."""
+
+    def __init__(self):
+        self.keys = np.empty((0, 4), dtype=np.int32)
+        self.times = np.empty(0, dtype=np.float64)
+
+    def __len__(self) -> int:
+        return len(self.times)
+
+    def __bool__(self) -> bool:
+        return len(self.times) > 0
+
+    def clear(self):
+        self.__init__()
+
+    @staticmethod
+    def _codes(keys: np.ndarray) -> np.ndarray:
+        k = keys.astype(np.int64)
+        return ((k[:, 0] + 128) << 48) | ((k[:, 1] + 32768) << 32) | ((k[:, 2] + 32768) << 16) | (k[:, 3] + 32768)
+
+    def set(self, keys: np.ndarray, times: np.ndarray):
+        """Replace the contents; cells that appear more than once keep their latest time."""
+        if len(keys) == 0:
+            self.clear()
+            return
+        codes = self._codes(keys)
+        order = np.lexsort((times, codes))
+        sorted_codes = codes[order]
+        last = np.append(sorted_codes[1:] != sorted_codes[:-1], True)
+        keep = order[last]
+        self.keys, self.times = keys[keep].astype(np.int32), times[keep].astype(np.float64)
+
+    def add(self, keys: np.ndarray, now: float):
+        self.set(np.concatenate([self.keys, keys.astype(np.int32)]),
+                 np.concatenate([self.times, np.full(len(keys), now)]))
+
+    def expire(self, now: float, life: float):
+        keep = now - self.times <= life
+        if not keep.all():
+            self.keys, self.times = self.keys[keep], self.times[keep]
+
+
 def _ramp(z: np.ndarray) -> np.ndarray:
     """Colour by height from the palette ramp (0 to 2 m)."""
     ramp = np.array(PALETTE["ramp"], dtype=np.float64)
@@ -331,7 +397,8 @@ class LidarSceneMixin:
     def _init_scene(self, model_triangles: int = MODEL_MAX_TRIANGLES):
         self.scans: deque = deque(maxlen=SCAN_HISTORY)
         self.scan_version = 0
-        self.voxels: Dict[tuple, float] = {}
+        self.voxels = DotStore()
+        self.dot_life = VOXEL_LIFETIME_S
         self.tracks: Dict[int, PersonTrack] = {}
         self._next_track = 0
         self.simulated = False
@@ -398,10 +465,18 @@ class LidarSceneMixin:
 
         blocks = static & (pts[:, 2] <= CEILING_HIDE_M)
         if blocks.any():
-            keys = np.unique(np.floor(pts[blocks] / VOXEL_SIZE).astype(np.int32), axis=0)
-            for k in map(tuple, keys):
-                self.voxels[k] = now
-        self.voxels = {k: t for k, t in self.voxels.items() if now - t <= VOXEL_LIFETIME_S}
+            self.voxels.add(_dot_cells(pts[blocks]), now)
+        self.voxels.expire(now, self.dot_life)
+
+    def set_dot_life(self, life: float, now: float):
+        """How long room dots stay. Ages are rescaled so every dot keeps its current brightness
+        and carries on fading at the new rate."""
+        if life == self.dot_life:
+            return
+        if self.voxels:
+            self.voxels.times = now - (now - self.voxels.times) * (life / self.dot_life)
+            self.scan_version += 1
+        self.dot_life = life
 
     def _update_tracks(self, detections: List[Dict], now: float) -> List[Dict]:
         """Match detections to tracks (closest pairs first) and return the detections of confirmed tracks.
@@ -458,14 +533,12 @@ class LidarSceneMixin:
             return np.asarray(xy, dtype=np.float64) @ rot.T
 
         if self.voxels:
-            keys = np.array(list(self.voxels.keys()), dtype=np.float64)
-            times = list(self.voxels.values())
-            centres = (keys + 0.5) * VOXEL_SIZE
+            centres, _ = _dot_centres(self.voxels.keys)
             centres[:, :2] = turn(centres[:, :2])
-            moved: Dict[tuple, float] = {}
-            for k, t in zip(map(tuple, np.floor(centres / VOXEL_SIZE).astype(np.int32)), times):
-                moved[k] = max(t, moved.get(k, t))
-            self.voxels = moved
+            size = np.clip(np.hypot(centres[:, 0], centres[:, 1]) * DOT_PER_M, DOT_MIN_M, DOT_MAX_M)
+            level = np.round(np.log(size) / math.log(DOT_LEVEL_RATIO))
+            idx = np.floor(centres / (DOT_LEVEL_RATIO ** level)[:, None])
+            self.voxels.set(np.column_stack([level, idx]).astype(np.int32), self.voxels.times)
         for scan in self.scans:
             for kind in ("floor", "person"):
                 pts = scan[kind]
@@ -916,7 +989,7 @@ class LidarSceneMixin:
             return
         per = {k: 1000 * v / self._timed_frames for k, v in self._timings.items()}
         parts = ", ".join(f"{k} {v:.1f}" for k, v in per.items() if k != "total")
-        self.logger.debug("Lidar frame ms (%s): total %.1f (%s), %d blocks, %.0f fps",
+        self.logger.debug("Lidar frame ms (%s): total %.1f (%s), %d dots, %.0f fps",
                           self.RENDERER, per.get("total", 0), parts, len(self.voxels), self.fps())
         self._timings.clear()
         self._timed_frames = 0
@@ -957,68 +1030,37 @@ class LidarView(LidarSceneMixin, QWidget):
             self._polyline(painter, cam, self._ring_points(r))
 
     def _draw_blocks(self, painter: QPainter, cam, now: float):
+        """Room dots: squares whose real size grows with distance, faded by age, in one colour."""
         if not self.voxels:
             return
-        keys = np.array(list(self.voxels.keys()), dtype=np.float64)
-        ages = now - np.array(list(self.voxels.values()))
-        life = np.clip(1 - ages / VOXEL_LIFETIME_S, 0, 1)
-        o = keys * VOXEL_SIZE
-        s = VOXEL_SIZE * (1 - VOXEL_GAP)
-        k = _fog(o[:, :2] + s / 2)
-        cam_pos = cam[0]
-
-        x0, y0, z0 = o[:, 0], o[:, 1], o[:, 2]
-        x1, y1, z1 = x0 + s, y0 + s, z0 + s
-
-        ik = keys.astype(np.int64) + 512
-        code = (ik[:, 0] << 20) | (ik[:, 1] << 10) | ik[:, 2]
-
-        def free(dx: int, dy: int, dz: int) -> np.ndarray:
-            return ~np.isin(code + (dx << 20) + (dy << 10) + dz, code)
-
-        faces = [
-            ("top", free(0, 0, 1), [(x0, y0, z1), (x1, y0, z1), (x1, y1, z1), (x0, y1, z1)]),
-            ("side", (cam_pos[0] > x1) & free(1, 0, 0), [(x1, y0, z0), (x1, y1, z0), (x1, y1, z1), (x1, y0, z1)]),
-            ("side", (cam_pos[0] < x0) & free(-1, 0, 0), [(x0, y0, z0), (x0, y1, z0), (x0, y1, z1), (x0, y0, z1)]),
-            ("side", (cam_pos[1] > y1) & free(0, 1, 0), [(x0, y1, z0), (x1, y1, z0), (x1, y1, z1), (x0, y1, z1)]),
-            ("side", (cam_pos[1] < y0) & free(0, -1, 0), [(x0, y0, z0), (x1, y0, z0), (x1, y0, z1), (x0, y0, z1)]),
-        ]
-        strength = np.clip(life * (0.45 + 0.85 * k), 0, 1.3)
-        bucket = np.clip((strength * 4).astype(int), 0, 5)
+        ages = now - self.voxels.times
+        life = np.clip(1 - ages / self.dot_life, 0, 1)
+        centres, cell = _dot_centres(self.voxels.keys)
+        k = _fog(centres[:, :2])
+        sx, sy, _, scale, valid = self._project(cam, centres)
+        size = np.clip(scale * cell * DOT_FILL, 1.0, DOT_MAX_PX)
+        strength = np.clip(life * DOT_ALPHA * (0.45 + 0.85 * k), 0, 0.9)
+        bucket = np.clip((strength * 8).astype(int), 0, 7)
         tone = 0.5 + 0.5 * k
+        ok = valid & (strength > 0.01)
 
-        fills: Dict[tuple, QPainterPath] = {}
-        edges: Dict[int, QPainterPath] = {}
+        paths: Dict[int, QPainterPath] = {}
         tones: Dict[int, List[float]] = {}
-        for kind, mask, quad in faces:
-            idx = np.nonzero(mask)[0]
-            if len(idx) == 0:
-                continue
-            pts = np.stack([np.stack([c[0][idx], c[1][idx], c[2][idx]], axis=1) for c in quad], axis=1)
-            sx, sy, _, _, valid = self._project(cam, pts.reshape(-1, 3))
-            sx, sy, valid = sx.reshape(-1, 4), sy.reshape(-1, 4), valid.reshape(-1, 4).all(axis=1)
-            for j in np.nonzero(valid)[0]:
-                b = int(bucket[idx[j]])
-                poly = QPolygonF([QPointF(sx[j, 0], sy[j, 0]), QPointF(sx[j, 1], sy[j, 1]),
-                                  QPointF(sx[j, 2], sy[j, 2]), QPointF(sx[j, 3], sy[j, 3])])
-                fills.setdefault((kind, b), QPainterPath()).addPolygon(poly)
-                edges.setdefault(b, QPainterPath()).addPolygon(poly)
-                tones.setdefault(b, []).append(tone[idx[j]])
+        for j in np.nonzero(ok)[0]:
+            b = int(bucket[j])
+            h = size[j] / 2
+            paths.setdefault(b, QPainterPath()).addRect(QRectF(sx[j] - h, sy[j] - h, size[j], size[j]))
+            tones.setdefault(b, []).append(tone[j])
 
         base = np.array(PALETTE["block"], dtype=np.float64)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing, False)
-        for (kind, b), path in fills.items():
+        painter.setPen(Qt.PenStyle.NoPen)
+        for b, path in paths.items():
             path.setFillRule(Qt.FillRule.WindingFill)
             col = _mix_fog(base, np.array(np.mean(tones[b])))
-            level = (b + 0.5) / 4
-            painter.setPen(Qt.PenStyle.NoPen)
-            painter.setBrush(_rgb(col, 255 * min(0.6, (0.34 if kind == "top" else 0.16) * level)))
+            painter.setBrush(_rgb(col, 255 * (b + 0.5) / 8))
             painter.drawPath(path)
         painter.setBrush(Qt.BrushStyle.NoBrush)
-        for b, path in edges.items():
-            col = _mix_fog(base, np.array(np.mean(tones[b])))
-            painter.setPen(QPen(_rgb(col, 255 * min(0.75, 0.35 * (b + 0.5) / 4)), 1))
-            painter.drawPath(path)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
 
     def _draw_points(self, painter: QPainter, cam):
@@ -1165,6 +1207,7 @@ GL_FLOAT, GL_LEQUAL = 0x1406, 0x0203
 GL_POINT_SPRITE = 0x8861
 GL_TEXTURE0, GL_TEXTURE_2D = 0x84C0, 0x0DE1
 VERTEX_STRIDE = 32
+DOT_STRIDE = 36
 MESH_STRIDE = 40
 
 BLOOM = True
@@ -1192,6 +1235,27 @@ void main() {
     if (u_life > 0.0) a *= clamp(1.0 - (u_now - a_size) / u_life, 0.0, 1.0);
     v_col = vec4(a_col.rgb, a);
     gl_PointSize = clamp(a_size * u_focal / max(gl_Position.w, 0.1), u_min_size, u_max_size);
+}
+"""
+
+DOT_VERTEX_SHADER = """
+#version 120
+attribute vec3 a_pos;
+attribute vec4 a_col;
+attribute float a_size;
+attribute float a_seen;
+uniform mat4 u_mvp;
+uniform float u_focal;
+uniform float u_max_size;
+uniform float u_dim;
+uniform float u_now;
+uniform float u_life;
+varying vec4 v_col;
+void main() {
+    gl_Position = u_mvp * vec4(a_pos, 1.0);
+    float a = a_col.a * u_dim * clamp(1.0 - (u_now - a_seen) / u_life, 0.0, 1.0);
+    v_col = vec4(a_col.rgb, a);
+    gl_PointSize = clamp(a_size * u_focal / max(gl_Position.w, 0.1), 1.0, u_max_size);
 }
 """
 
@@ -1325,7 +1389,7 @@ def _box_mesh(mn, mx, rgba, edge_rgba):
 
 
 class LidarGLView(LidarSceneMixin, QOpenGLWidget):
-    """OpenGL 2.1 renderer: blocks, points, glow, reflections and the lit robot on the GPU;
+    """OpenGL 2.1 renderer: dots, points, glow, reflections and the lit robot on the GPU;
     trails, figures and labels drawn on top with QPainter."""
 
     RENDERER = "opengl"
@@ -1338,6 +1402,7 @@ class LidarGLView(LidarSceneMixin, QOpenGLWidget):
         self.gl = None
         self.program = None
         self.mesh_program = None
+        self.dot_program = None
         self.post_program = None
         self.vao = None
         self.vbo = None
@@ -1349,7 +1414,7 @@ class LidarGLView(LidarSceneMixin, QOpenGLWidget):
         self._static = {}
         self._fbo_scale = 1.0
         self._points_cache = (None, None, None, None)
-        self._blocks_cache = (None, None, None)
+        self._dots_cache = (None, None)
         self._buffers: Dict[str, tuple] = {}
         self._frame_now = 0.0
         self._static_dirty = False
@@ -1378,6 +1443,7 @@ class LidarGLView(LidarSceneMixin, QOpenGLWidget):
                 raise RuntimeError("OpenGL 2.1 functions unavailable")
             self.program = self._make_program(VERTEX_SHADER, FRAGMENT_SHADER, ("a_pos", "a_col", "a_size"))
             self.mesh_program = self._make_program(MESH_VERTEX_SHADER, MESH_FRAGMENT_SHADER, ("a_pos", "a_nrm", "a_col"))
+            self.dot_program = self._make_program(DOT_VERTEX_SHADER, FRAGMENT_SHADER, ("a_pos", "a_col", "a_size", "a_seen"))
             self.vao = QOpenGLVertexArrayObject(self)
             if not self.vao.create():
                 self.vao = None
@@ -1496,62 +1562,34 @@ class LidarGLView(LidarSceneMixin, QOpenGLWidget):
 
     # ---------- per-frame geometry ----------
 
-    def _block_geometry(self, cam):
-        """Block faces and edges. Each vertex carries its voxel's last-seen time (seconds since the
-        view started) in the size slot, and the shader fades it, so this only rebuilds when a scan
-        arrives or the camera crosses a voxel plane."""
+    def _dot_geometry(self):
+        """Room dots: position, colour, real size and last-seen time (seconds since the view started).
+        The shader sizes them by distance from the camera and fades them by age, so this only
+        rebuilds when a scan arrives."""
         if not self.voxels:
-            return None, None
-        keys = np.array(list(self.voxels.keys()), dtype=np.float64)
-        seen = np.array(list(self.voxels.values())) - self._start
-        o = keys * VOXEL_SIZE
-        s = VOXEL_SIZE * (1 - VOXEL_GAP)
-        k = _fog(o[:, :2] + s / 2)
-        cam_pos = cam[0]
-        ik = keys.astype(np.int64) + 512
-        code = (ik[:, 0] << 20) | (ik[:, 1] << 10) | ik[:, 2]
-
-        def free(dx: int, dy: int, dz: int) -> np.ndarray:
-            return ~np.isin(code + (dx << 20) + (dy << 10) + dz, code)
-
-        x0, y0, z0 = o[:, 0], o[:, 1], o[:, 2]
-        x1, y1, z1 = x0 + s, y0 + s, z0 + s
-        faces = [
-            (0.34, free(0, 0, 1), [(x0, y0, z1), (x1, y0, z1), (x1, y1, z1), (x0, y1, z1)]),
-            (0.16, (cam_pos[0] > x1) & free(1, 0, 0), [(x1, y0, z0), (x1, y1, z0), (x1, y1, z1), (x1, y0, z1)]),
-            (0.16, (cam_pos[0] < x0) & free(-1, 0, 0), [(x0, y1, z0), (x0, y0, z0), (x0, y0, z1), (x0, y1, z1)]),
-            (0.16, (cam_pos[1] > y1) & free(0, 1, 0), [(x1, y1, z0), (x0, y1, z0), (x0, y1, z1), (x1, y1, z1)]),
-            (0.16, (cam_pos[1] < y0) & free(0, -1, 0), [(x0, y0, z0), (x1, y0, z0), (x1, y0, z1), (x0, y0, z1)]),
-        ]
-        strength = 0.45 + 0.85 * k
+            return None
+        centres, cell = _dot_centres(self.voxels.keys)
+        seen = self.voxels.times - self._start
+        k = _fog(centres[:, :2])
         col = _mix_fog(np.array(PALETTE["block"], dtype=np.float64), 0.5 + 0.5 * k) / 255.0
-        tris, lines = [], []
-        for base_alpha, mask, quad in faces:
-            idx = np.nonzero(mask)[0]
-            if len(idx) == 0:
-                continue
-            c = [np.stack([q[0][idx], q[1][idx], q[2][idx]], axis=1) for q in quad]
-            fill = np.concatenate([col[idx], (base_alpha * strength[idx])[:, None]], axis=1)
-            edge = np.concatenate([col[idx], (0.35 * strength[idx])[:, None]], axis=1)
-            tris.append(_verts(_quads_to_tris(*c), np.repeat(fill, 6, axis=0), np.repeat(seen[idx], 6)))
-            lines.append(_verts(_quads_to_lines(*c), np.repeat(edge, 8, axis=0), np.repeat(seen[idx], 8)))
-        if not tris:
-            return None, None
-        return np.concatenate(tris), np.concatenate(lines)
+        out = np.empty((len(centres), 9), dtype=np.float32)
+        out[:, :3] = centres
+        out[:, 3:6] = col
+        out[:, 6] = np.clip(DOT_ALPHA * (0.45 + 0.85 * k), 0, 0.9)
+        out[:, 7] = cell * DOT_FILL
+        out[:, 8] = seen
+        return out
 
     def _scene_geometry(self, cam):
-        """Blocks, points and proximity wedges, rebuilt only when their inputs change."""
+        """Dots, points and proximity wedges, rebuilt only when their inputs change."""
         if self._points_cache[0] != self.scan_version:
             core, glow = self._point_geometry()
             self._points_cache = (self.scan_version, core, glow, self._proximity_geometry())
-        side = VOXEL_SIZE * (1 - VOXEL_GAP)
-        cell = tuple(np.floor(cam[0][:2] / VOXEL_SIZE).astype(int)) + tuple(np.floor((cam[0][:2] - side) / VOXEL_SIZE).astype(int))
-        key = (self.scan_version, cell)
-        if self._blocks_cache[0] != key:
-            self._blocks_cache = (key,) + self._block_geometry(cam)
-        _, blocks, block_edges = self._blocks_cache
+        if self._dots_cache[0] != self.scan_version:
+            self._dots_cache = (self.scan_version, self._dot_geometry())
+        _, dots = self._dots_cache
         _, core, glow, proximity = self._points_cache
-        return blocks, block_edges, core, glow, proximity
+        return dots, core, glow, proximity
 
     def _point_geometry(self):
         person = np.array(PALETTE["person"], dtype=np.float64) * 0.6 + 100
@@ -1667,6 +1705,27 @@ class LidarGLView(LidarSceneMixin, QOpenGLWidget):
         self._release_attributes(p, 3)
         buf.release()
 
+    def _draw_dots(self, data: Optional[np.ndarray], mvp: QMatrix4x4, dim: float = 1.0, key: Optional[str] = None):
+        if data is None or len(data) == 0:
+            return
+        dpr = self.devicePixelRatioF()
+        focal = (self.height() / 2) / math.tan(math.radians(FIELD_OF_VIEW_DEG) / 2) * dpr * self._fbo_scale
+        p = self.dot_program
+        p.bind()
+        p.setUniformValue("u_mvp", mvp)
+        p.setUniformValue("u_focal", float(focal))
+        p.setUniformValue("u_max_size", float(DOT_MAX_PX * dpr * self._fbo_scale))
+        p.setUniformValue("u_round", 0)
+        p.setUniformValue("u_dim", float(dim))
+        p.setUniformValue("u_now", float(self._frame_now))
+        p.setUniformValue("u_life", float(self.dot_life))
+        buf = self._buffer_for(key, data)
+        self._attributes(p, ((0, 0, 3), (1, 12, 4), (2, 28, 1), (3, 32, 1)), DOT_STRIDE)
+        self.gl.glDrawArrays(GL_POINTS, 0, len(data))
+        self._release_attributes(p, 4)
+        buf.release()
+        self.program.bind()
+
     def _draw_mesh(self, mvp: QMatrix4x4, cam, dim: float = 1.0):
         if not self.mesh_count:
             return
@@ -1727,7 +1786,10 @@ class LidarGLView(LidarSceneMixin, QOpenGLWidget):
         self._fbo_scale = 0.5
         self.program.bind()
         for mode, data, kwargs in glow_layers:
-            self._draw(mode, data, mvp, **kwargs)
+            if mode == "dots":
+                self._draw_dots(data, mvp, **kwargs)
+            else:
+                self._draw(mode, data, mvp, **kwargs)
         self._fbo_scale = 1.0
         gl.glDisable(GL_BLEND)
         for _ in range(2):
@@ -1763,7 +1825,7 @@ class LidarGLView(LidarSceneMixin, QOpenGLWidget):
 
         t0 = time.perf_counter()
         self._frame_now = now - self._start
-        blocks, block_edges, core, glow, proximity = self._scene_geometry(cam)
+        dots, core, glow, proximity = self._scene_geometry(cam)
         self._timings["geometry"] = self._timings.get("geometry", 0.0) + (time.perf_counter() - t0)
 
         m = self._matrices(cam)
@@ -1782,7 +1844,9 @@ class LidarGLView(LidarSceneMixin, QOpenGLWidget):
         gl.glEnable(GL_BLEND)
         if FLOOR_REFLECTION and self.preset != "eye":
             gl.glBlendFunc(GL_SRC_ALPHA, GL_ONE)
-            self._draw(GL_TRIANGLES, blocks, mirror, dim=REFLECTION_DIM, key="blocks", fade=True)
+            gl.glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA)
+            self._draw_dots(dots, mirror, dim=REFLECTION_DIM, key="dots")
+            gl.glBlendFunc(GL_SRC_ALPHA, GL_ONE)
             self._draw(GL_POINTS, core, mirror, min_size=1.3, max_size=4.0, dim=REFLECTION_DIM, key="core")
             if show_robot:
                 gl.glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA)
@@ -1811,9 +1875,8 @@ class LidarGLView(LidarSceneMixin, QOpenGLWidget):
         if show_robot:
             self._draw(GL_LINES, self._static["robot_edge"], mvp)
 
+        self._draw_dots(dots, mvp, key="dots")
         gl.glBlendFunc(GL_SRC_ALPHA, GL_ONE)
-        self._draw(GL_TRIANGLES, blocks, mvp, key="blocks", fade=True)
-        self._draw(GL_LINES, block_edges, mvp, key="block_edges", fade=True)
         self._draw(GL_POINTS, glow, mvp, round_points=True, min_size=4.0, max_size=26.0, key="glow")
         self._draw(GL_POINTS, core, mvp, round_points=False, min_size=1.3, max_size=4.0, key="core")
 
@@ -1824,8 +1887,7 @@ class LidarGLView(LidarSceneMixin, QOpenGLWidget):
             t1 = time.perf_counter()
             try:
                 self._render_bloom([
-                    (GL_TRIANGLES, blocks, {"dim": 0.8, "key": "blocks", "fade": True}),
-                    (GL_LINES, block_edges, {"key": "block_edges", "fade": True}),
+                    ("dots", dots, {"dim": 0.8, "key": "dots"}),
                     (GL_POINTS, glow, {"round_points": True, "min_size": 4.0, "max_size": 26.0, "key": "glow"}),
                     (GL_POINTS, core, {"min_size": 1.3, "max_size": 4.0, "key": "core"}),
                 ], mvp, now)
@@ -1900,6 +1962,7 @@ class LidarScreen(BaseScreen):
             self.websocket.connected.connect(self._on_reconnected)
         self._sim_start = time.monotonic()
         self._last_scan = 0.0
+        self._parked_since = None
         self._last_status_request = 0.0
         self._scan_times: deque = deque(maxlen=20)
 
@@ -2037,7 +2100,7 @@ class LidarScreen(BaseScreen):
         new = LidarView()
         for attr in ("scans", "voxels", "tracks", "_next_track", "simulated", "last_scan_time", "preset", "target",
                      "yaw_offset", "pitch", "distance", "auto_sway", "_yaw", "focus_track", "proximity", "nearest_object",
-                     "empty_message", "scan_version", "sensor_pos", "head_pan_deg", "notice"):
+                     "empty_message", "scan_version", "sensor_pos", "head_pan_deg", "notice", "dot_life"):
             setattr(new, attr, getattr(old, attr))
         self.card_layout.replaceWidget(old, new)
         old.hide()
@@ -2193,6 +2256,7 @@ class LidarScreen(BaseScreen):
         if "yaw" in extras:
             self._apply_body_yaw(extras["yaw"])
         now = time.monotonic()
+        self._update_parked(extras.get("parked", False), now)
         self._last_live = now
         self._live_frames.append(points)
         detections = detect_people(np.concatenate(self._live_frames), self._camera_bearings())
@@ -2204,8 +2268,10 @@ class LidarScreen(BaseScreen):
         now = time.monotonic()
         if self.test_button.isChecked() and now - self._last_scan >= SCAN_INTERVAL_S:
             self._last_scan = now
-            points, truth = self.simulator.scan(now - self._sim_start)
+            t = now - self._sim_start
+            points, truth = self.simulator.scan(t)
             self._apply_body_yaw(self.simulator.yaw)
+            self._update_parked(self.simulator.parked(t), now)
             self._live_frames.append(points)
             bearings = [math.degrees(math.atan2((d["box"][0] + d["box"][2]) / 2, (d["box"][1] + d["box"][3]) / 2))
                         for d in truth if d.get("label") == "PERSON"]
@@ -2224,6 +2290,16 @@ class LidarScreen(BaseScreen):
             self.view.empty_message = self._empty_message()
         self.view.set_focus(self._focus_track(now))
         self.view.update()
+
+    def _update_parked(self, parked: bool, now: float):
+        """Keep room dots for PARKED_LIFETIME_S once WALL-E has been still for PARKED_SETTLE_S,
+        so the L2's shifting scan pattern fills the room in; back to the short life as soon as he moves."""
+        if not parked:
+            self._parked_since = None
+        elif self._parked_since is None:
+            self._parked_since = now
+        settled = self._parked_since is not None and now - self._parked_since >= PARKED_SETTLE_S
+        self.view.set_dot_life(PARKED_LIFETIME_S if settled else VOXEL_LIFETIME_S, now)
 
     def _update_stats(self, n_points: int, n_people: int):
         closest = self._closest_text()
