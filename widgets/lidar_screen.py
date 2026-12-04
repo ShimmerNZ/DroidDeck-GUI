@@ -4,7 +4,7 @@
 WALL-E Control System - 3D Lidar Surroundings Screen
 
 Shows the point cloud from the forward-facing Unitree L2 as a 3D scene with
-WALL-E in the middle. Static returns are drawn as glowing dots that grow with distance, the floor as
+WALL-E in the middle. Static returns are drawn as glowing dots that grow with distance and are coloured by height, the floor as
 points, and tracked people as walking figures with trails and labels. TEST
 DATA feeds the view from a simulated scene so it can be checked without the
 robot.
@@ -76,16 +76,18 @@ NOTICE_SECONDS = 5.0
 STATUS_POLL_S = 2.0
 
 FLOOR_HEIGHT = 0.06
-DOT_MIN_M = 0.03
+DOT_MIN_M = 0.02
 DOT_PER_M = 0.033
 DOT_MAX_M = 0.3
 DOT_LEVEL_RATIO = 1.12
 DOT_FILL = 0.85
 DOT_ALPHA = 0.6
 DOT_MAX_PX = 48.0
+DOT_HEIGHT_COLOURS = [(0.0, (230, 40, 30)), (0.35, (250, 130, 25)), (0.7, (245, 220, 40)),
+                      (1.1, (90, 220, 60)), (1.6, (40, 200, 210)), (2.2, (50, 90, 240))]
 CEILING_HIDE_M = 2.2
 VOXEL_LIFETIME_S = 1.5
-PARKED_LIFETIME_S = 20.0
+PARKED_LIFETIME_S = 5.0
 PARKED_SETTLE_S = 1.0
 FOG_NEAR_M = 2.5
 FOG_RANGE_M = 13.0
@@ -260,6 +262,13 @@ def _dot_centres(keys: np.ndarray):
     """Centres and cell sizes for (level, ix, iy, iz) cells."""
     cell = DOT_LEVEL_RATIO ** keys[:, 0].astype(np.float64)
     return (keys[:, 1:].astype(np.float64) + 0.5) * cell[:, None], cell
+
+
+def _dot_colour(z: np.ndarray) -> np.ndarray:
+    """Room dot colour by height: red at the floor through orange, yellow, green and cyan to blue."""
+    heights = np.array([h for h, _ in DOT_HEIGHT_COLOURS])
+    cols = np.array([c for _, c in DOT_HEIGHT_COLOURS], dtype=np.float64)
+    return np.stack([np.interp(z, heights, cols[:, i]) for i in range(3)], axis=1)
 
 
 class DotStore:
@@ -1030,7 +1039,7 @@ class LidarView(LidarSceneMixin, QWidget):
             self._polyline(painter, cam, self._ring_points(r))
 
     def _draw_blocks(self, painter: QPainter, cam, now: float):
-        """Room dots: squares whose real size grows with distance, faded by age, in one colour."""
+        """Room dots: squares whose real size grows with distance, coloured by height, faded by age."""
         if not self.voxels:
             return
         ages = now - self.voxels.times
@@ -1041,23 +1050,25 @@ class LidarView(LidarSceneMixin, QWidget):
         size = np.clip(scale * cell * DOT_FILL, 1.0, DOT_MAX_PX)
         strength = np.clip(life * DOT_ALPHA * (0.45 + 0.85 * k), 0, 0.9)
         bucket = np.clip((strength * 8).astype(int), 0, 7)
+        top = DOT_HEIGHT_COLOURS[-1][0]
+        band = np.clip((centres[:, 2] / top * 12).astype(int), 0, 11)
         tone = 0.5 + 0.5 * k
         ok = valid & (strength > 0.01)
 
-        paths: Dict[int, QPainterPath] = {}
-        tones: Dict[int, List[float]] = {}
+        paths: Dict[tuple, QPainterPath] = {}
+        tones: Dict[tuple, List[float]] = {}
         for j in np.nonzero(ok)[0]:
-            b = int(bucket[j])
+            key = (int(band[j]), int(bucket[j]))
             h = size[j] / 2
-            paths.setdefault(b, QPainterPath()).addRect(QRectF(sx[j] - h, sy[j] - h, size[j], size[j]))
-            tones.setdefault(b, []).append(tone[j])
+            paths.setdefault(key, QPainterPath()).addRect(QRectF(sx[j] - h, sy[j] - h, size[j], size[j]))
+            tones.setdefault(key, []).append(tone[j])
 
-        base = np.array(PALETTE["block"], dtype=np.float64)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing, False)
         painter.setPen(Qt.PenStyle.NoPen)
-        for b, path in paths.items():
+        for (band_i, b), path in paths.items():
             path.setFillRule(Qt.FillRule.WindingFill)
-            col = _mix_fog(base, np.array(np.mean(tones[b])))
+            base = _dot_colour(np.array([(band_i + 0.5) / 12 * top]))[0]
+            col = _mix_fog(base, np.array(np.mean(tones[(band_i, b)])))
             painter.setBrush(_rgb(col, 255 * (b + 0.5) / 8))
             painter.drawPath(path)
         painter.setBrush(Qt.BrushStyle.NoBrush)
@@ -1571,7 +1582,7 @@ class LidarGLView(LidarSceneMixin, QOpenGLWidget):
         centres, cell = _dot_centres(self.voxels.keys)
         seen = self.voxels.times - self._start
         k = _fog(centres[:, :2])
-        col = _mix_fog(np.array(PALETTE["block"], dtype=np.float64), 0.5 + 0.5 * k) / 255.0
+        col = _mix_fog(_dot_colour(centres[:, 2]), 0.5 + 0.5 * k) / 255.0
         out = np.empty((len(centres), 9), dtype=np.float32)
         out[:, :3] = centres
         out[:, 3:6] = col
