@@ -142,13 +142,13 @@ def _split_heads(cells: np.ndarray, centres: np.ndarray, zmax: np.ndarray) -> Li
 
 
 def detect_people(points: np.ndarray, bearings_deg: Optional[List[float]] = None,
-                  match_deg: float = 12.0) -> List[Dict]:
+                  match_deg: float = 12.0, origin: Tuple[float, float] = (0.0, 0.0)) -> List[Dict]:
     """Person-shaped clusters: narrow, 0.7-2.4 m tall columns that reach the floor.
 
     A cluster with two or more distinct heads is split into one detection per
     head. Clusters under SHORT_PERSON_M are marked "short" so the caller can
     hold them back until they move. Clusters are labelled PERSON when a camera person lies within
-    match_deg of their bearing, otherwise UNKNOWN. A person standing against a
+    match_deg of their bearing as seen from origin (the camera's position), otherwise UNKNOWN. A person standing against a
     wall merges with it and is not reported.
     """
     if points is None or len(points) == 0:
@@ -193,7 +193,7 @@ def detect_people(points: np.ndarray, bearings_deg: Optional[List[float]] = None
             cx, cy = sums[comp].sum(axis=0) / n
             label = "UNKNOWN"
             if bearings_deg:
-                bearing = math.degrees(math.atan2(cx, cy))
+                bearing = math.degrees(math.atan2(cx - origin[0], cy - origin[1]))
                 if min(abs(bearing - b) for b in bearings_deg) <= match_deg:
                     label = "PERSON"
             detections.append({

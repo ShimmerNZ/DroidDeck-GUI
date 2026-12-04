@@ -1022,6 +1022,7 @@ class CameraFeedScreen(BaseScreen):
             # video can be matched against it
             if self.tracking_enabled and processed_data.people is not None:
                 self._last_people = processed_data.people
+                self._last_people_time = time.monotonic()
                 self._send_people(processed_data.people)
                 self._handle_gestures(processed_data.people)
 

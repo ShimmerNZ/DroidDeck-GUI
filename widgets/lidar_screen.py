@@ -5,9 +5,7 @@ WALL-E Control System - 3D Lidar Surroundings Screen
 
 Shows the point cloud from the forward-facing Unitree L2 as a 3D scene with
 WALL-E in the middle. Static returns above the floor are drawn as dots that grow with distance and are coloured
-by height, and tracked people as walking figures with trails and labels. TEST
-DATA feeds the view from a simulated scene so it can be checked without the
-robot.
+by height, and tracked people as walking figures with trails and labels.
 """
 
 import math
@@ -27,7 +25,6 @@ from PyQt6.QtWidgets import QFrame, QHBoxLayout, QLabel, QPushButton, QVBoxLayou
 
 from core.logger import get_logger
 from core.lidar_frames import FRAME_MAGICS, decode_frame, detect_people
-from core.lidar_sim import DOME_HALF_ANGLE_DEG, SENSOR_POS, LidarSimulator
 from core.theme_manager import theme_manager
 from widgets.base_screen import BaseScreen
 from widgets.camera_screen import CARD_OBJECT_NAME, button_style, card_style, px_font
@@ -48,6 +45,8 @@ USE_OPENGL = True
 
 FRAME_INTERVAL_MS = 16
 SCAN_INTERVAL_S = 0.1
+SENSOR_POS = np.array([0.0, 0.5, 0.22])
+DOME_HALF_ANGLE_DEG = 96.0
 SCAN_HISTORY = 3
 DEFAULT_DISTANCE = 9.6
 DEFAULT_PITCH = 0.49
@@ -100,7 +99,8 @@ CENTRE_DEADBAND_M = 0.06
 CENTRE_CREEP = 0.15
 STILL_DISTANCE_M = 0.06
 HEADING_MIN_MOVE_M = 0.1
-SHORT_CONFIRM_MOVE_M = 0.3
+MOVER_MIN_M = 0.5
+CAMERA_PEOPLE_MAX_AGE_S = 0.5
 DISPLAY_EASE = 12.0
 TRAIL_SECONDS = 3.0
 POP_SECONDS = 0.8
@@ -351,6 +351,7 @@ class PersonTrack:
         self.first_seen = now
         self.last_seen = now
         self.confirmed = False
+        self.camera_confirmed = False
         self.pop_start: Optional[float] = None
         self.trail: deque = deque()
         self.detection: Dict = {}
@@ -388,9 +389,11 @@ class PersonTrack:
                 h = self.heading * 0.8 + np.array([dx, dy]) / dist * 0.2
                 self.heading = h / max(1e-6, np.linalg.norm(h))
         self.velocity = self.heading * self.speed
+        if detection.get("label") == "PERSON":
+            self.camera_confirmed = True
         if not self.confirmed:
-            self.confirmed = (not detection.get("short") or detection.get("label") == "PERSON"
-                              or float(np.linalg.norm(self.centre - self.origin)) >= SHORT_CONFIRM_MOVE_M)
+            self.confirmed = (self.camera_confirmed
+                              or float(np.linalg.norm(self.centre - self.origin)) >= MOVER_MIN_M)
 
     def advance(self, now: float, dt: float):
         target = self.predicted(now, SCAN_INTERVAL_S * 1.5)
@@ -407,7 +410,6 @@ class LidarSceneMixin:
         self.dot_life = VOXEL_LIFETIME_S
         self.tracks: Dict[int, PersonTrack] = {}
         self._next_track = 0
-        self.simulated = False
         self.last_scan_time = -10.0
         self.preset = "chase"
         self.target = np.array(VIEW_PRESETS["chase"]["target"])
@@ -425,7 +427,7 @@ class LidarSceneMixin:
         self.sensor_pos = np.array(SENSOR_POS, dtype=np.float64)
         self.head_pan_deg = 0.0
         self.notice: Optional[tuple] = None
-        self.empty_message = ("NO LIDAR CONNECTED", "Press TEST DATA to preview the view with a simulated scene")
+        self.empty_message = ("NO LIDAR CONNECTED", "Check the L2's power and Ethernet cable")
         self._start = time.monotonic()
         self._last_frame = self._start
         self._layer_cache = None
@@ -442,9 +444,8 @@ class LidarSceneMixin:
 
     # ---------- data ----------
 
-    def set_scan(self, points: np.ndarray, detections: List[Dict], simulated: bool = False):
+    def set_scan(self, points: np.ndarray, detections: List[Dict]):
         now = time.monotonic()
-        self.simulated = simulated
         self.last_scan_time = now
         self.scan_version += 1
         pts = np.asarray(points, dtype=np.float64).reshape(-1, 3)
@@ -610,7 +611,6 @@ class LidarSceneMixin:
         self.voxels.clear()
         self.tracks.clear()
         self.scan_version += 1
-        self.simulated = False
         self.nearest_object = None
         self.update()
 
@@ -841,7 +841,7 @@ class LidarSceneMixin:
 
     def _draw_trails_and_rings(self, painter: QPainter, cam, now: float):
         for tr in self.visible_tracks(now):
-            rgb = PALETTE["person"] if tr.detection.get("label") == "PERSON" else PALETTE["unknown"]
+            rgb = PALETTE["person"] if tr.camera_confirmed else PALETTE["unknown"]
             pts = list(tr.trail)
             for i in range(1, len(pts)):
                 a = self._p1(cam, (pts[i - 1][0], pts[i - 1][1], 0))
@@ -862,7 +862,7 @@ class LidarSceneMixin:
 
     def _draw_figure(self, painter: QPainter, cam, tr: PersonTrack, dt: float):
         tr.phase += dt * tr.speed * 5.5
-        rgb = PALETTE["person"] if tr.detection.get("label") == "PERSON" else PALETTE["unknown"]
+        rgb = PALETTE["person"] if tr.camera_confirmed else PALETTE["unknown"]
         f = tr.heading
         side = np.array([f[1], -f[0]])
         c = tr.display
@@ -922,7 +922,7 @@ class LidarSceneMixin:
         top = self._p1(cam, (c[0], c[1], 1.78))
         if top:
             det = tr.detection
-            label = "PERSON" if det.get("label") == "PERSON" else "UNKNOWN"
+            label = "PERSON" if tr.camera_confirmed else "UNKNOWN"
             self._label(painter, top[0], top[1] - 4, f"{label} {det.get('distance', 0):.1f} m", _rgb(rgb), leader=True)
 
     def _draw_overlay(self, painter: QPainter):
@@ -946,8 +946,6 @@ class LidarSceneMixin:
             painter.drawText(QPointF(box.left() + 26, y + 4), text)
         painter.setBrush(Qt.BrushStyle.NoBrush)
 
-        if self.simulated and self.scans:
-            self._label(painter, self.width() / 2, HEADER_INSET + HEADER_HEIGHT + 30, "SIMULATED DATA", _rgb(PALETTE["unknown"]))
         if self.notice is not None:
             text, colour, until = self.notice
             if time.monotonic() < until:
@@ -1977,7 +1975,6 @@ class LidarScreen(BaseScreen):
 
     def _setup_screen(self):
         self.setStyleSheet("background: transparent;")
-        self.simulator = LidarSimulator()
         self.camera_source = None
         self._attention = {"state": None, "focus_id": None, "time": 0.0}
         self.subscribe("attention_state", self._on_attention_state)
@@ -1995,8 +1992,6 @@ class LidarScreen(BaseScreen):
                 for magic in FRAME_MAGICS:
                     self.websocket.register_binary_handler(magic, self._on_lidar_frame)
             self.websocket.connected.connect(self._on_reconnected)
-        self._sim_start = time.monotonic()
-        self._last_scan = 0.0
         self._parked_since = None
         self._last_status_request = 0.0
         self._scan_times: deque = deque(maxlen=20)
@@ -2020,11 +2015,12 @@ class LidarScreen(BaseScreen):
         self.stats_label.setFont(px_font(13))
         self.stats_label.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
 
-        self.test_button = QPushButton("TEST DATA")
-        self.test_button.setCheckable(True)
-        self.test_button.setFixedSize(110, 26)
-        self.test_button.setFont(px_font(12, bold=True))
-        self.test_button.toggled.connect(self._on_test_toggled)
+        self.active_button = QPushButton("LIDAR: ON")
+        self.active_button.setCheckable(True)
+        self.active_button.setChecked(True)
+        self.active_button.setFixedSize(110, 26)
+        self.active_button.setFont(px_font(12, bold=True))
+        self.active_button.clicked.connect(self._on_active_clicked)
 
         self.view_button = QPushButton("VIEW: CHASE")
         self.view_button.setFixedSize(110, 26)
@@ -2042,7 +2038,7 @@ class LidarScreen(BaseScreen):
         header.addWidget(self.title_label)
         header.addStretch(1)
         header.addWidget(self.stats_label)
-        header.addWidget(self.test_button)
+        header.addWidget(self.active_button)
         header.addWidget(self.level_button)
         header.addWidget(self.view_button)
         header.addWidget(self.reset_button)
@@ -2100,9 +2096,6 @@ class LidarScreen(BaseScreen):
         tracks = {t.id: t for t in self.view.visible_tracks(now)}
         if not tracks:
             return None
-        if self.test_button.isChecked():
-            people = [t for t in tracks.values() if t.detection.get("label") == "PERSON"]
-            return min(people, key=lambda t: float(np.linalg.norm(t.centre)), default=None).id if people else None
         att = self._attention
         state = (att["state"] or "").upper()
         if att["focus_id"] is None or state in ("", "OFF") or now - att["time"] > ATTENTION_TIMEOUT_S:
@@ -2133,7 +2126,7 @@ class LidarScreen(BaseScreen):
         if isinstance(old, LidarView):
             return
         new = LidarView()
-        for attr in ("scans", "voxels", "tracks", "_next_track", "simulated", "last_scan_time", "preset", "target",
+        for attr in ("scans", "voxels", "tracks", "_next_track", "last_scan_time", "preset", "target",
                      "yaw_offset", "pitch", "distance", "auto_sway", "_yaw", "focus_track", "proximity", "nearest_object",
                      "empty_message", "scan_version", "sensor_pos", "head_pan_deg", "notice", "dot_life",
                      "auto_fit", "_fit_scale"):
@@ -2149,28 +2142,10 @@ class LidarScreen(BaseScreen):
         self.card.setStyleSheet(card_style())
         self.title_label.setStyleSheet(f"color: {primary}; border: none; background: transparent;")
         self.stats_label.setStyleSheet("color: #9e9e9e; border: none; background: transparent;")
-        self.test_button.setStyleSheet(button_style(checked_fill=primary))
+        self.active_button.setStyleSheet(button_style(checked_fill=primary))
         self.reset_button.setStyleSheet(button_style())
         self.level_button.setStyleSheet(button_style())
         self.view_button.setStyleSheet(button_style())
-
-    def _on_test_toggled(self, checked: bool):
-        self._scan_times.clear()
-        self._live_frames.clear()
-        self.view.clear()
-        self._last_yaw = None
-        self.view.head_pan_deg = 0.0
-        self.level_button.setEnabled(not checked)
-        if checked:
-            self.view.set_sensor_pos(SENSOR_POS)
-        elif (self._lidar_status.get("mount") or {}).get("position_m"):
-            self.view.set_sensor_pos(self._lidar_status["mount"]["position_m"])
-        if checked:
-            self._sim_start = time.monotonic()
-            self._last_scan = 0.0
-        else:
-            self._show_lidar_status()
-        self._set_stream(self.isVisible() and not checked)
 
     # ---------- live lidar ----------
 
@@ -2186,17 +2161,17 @@ class LidarScreen(BaseScreen):
 
     def _on_reconnected(self):
         self._streaming = False
-        self._set_stream(self.isVisible() and not self.test_button.isChecked(), force=True)
+        self._set_stream(self.isVisible(), force=True)
 
     def _level_floor(self):
         """Ask the backend to measure the mount tilt and height from the floor and save them."""
         if self.send_websocket_message("lidar_level_floor"):
             self.level_button.setEnabled(False)
             self.view.show_notice("LEVELLING - KEEP THE FLOOR AHEAD CLEAR", PALETTE["accent"])
-            QTimer.singleShot(5000, lambda: self.level_button.setEnabled(not self.test_button.isChecked()))
+            QTimer.singleShot(5000, lambda: self.level_button.setEnabled(True))
 
     def _on_level_result(self, message: Dict):
-        self.level_button.setEnabled(not self.test_button.isChecked())
+        self.level_button.setEnabled(True)
         if message.get("ok"):
             self.view.show_notice(f"FLOOR LEVELLED  ·  {message.get('corrected_deg', 0):.1f}° CORRECTED  ·  "
                                   f"HEIGHT {message.get('height_m', 0):.2f} m", PALETTE["person"])
@@ -2214,13 +2189,28 @@ class LidarScreen(BaseScreen):
                 self.view.show_notice(f"TILTED {message.get('tilt_deg', 0):.0f}°{suffix}", colour)
         elif message.get("kind") == "bump":
             self.view.show_notice(f"BUMP  ·  {message.get('jolt_g', 0):.1f} g", PALETTE["unknown"])
+        elif message.get("kind") == "brake":
+            self.view.show_notice(f"AUTO-BRAKE  ·  OBSTACLE {message.get('clearance_m', 0):.1f} m AHEAD", BLIND_DANGER)
+
+    def _on_active_clicked(self, checked: bool):
+        """Lidar on/off switch: the backend applies and saves it, then sends back the new status."""
+        self._show_active(checked)
+        if not self.send_websocket_message("lidar_set_active", active=checked):
+            self._show_active(self._lidar_status.get("active", True))
+
+    def _show_active(self, active: bool):
+        self.active_button.blockSignals(True)
+        self.active_button.setChecked(bool(active))
+        self.active_button.blockSignals(False)
+        self.active_button.setText("LIDAR: ON" if active else "LIDAR: OFF")
 
     def _on_lidar_status(self, message: Dict):
         self._lidar_status = message
+        self._show_active(message.get("active", True))
         mount = message.get("mount") or {}
-        if mount.get("position_m") and not self.test_button.isChecked():
+        if mount.get("position_m"):
             self.view.set_sensor_pos(mount["position_m"])
-        if not self.test_button.isChecked() and time.monotonic() - self._last_live > LIVE_TIMEOUT_S:
+        if time.monotonic() - self._last_live > LIVE_TIMEOUT_S:
             self._show_lidar_status()
 
     def _show_lidar_status(self):
@@ -2229,6 +2219,8 @@ class LidarScreen(BaseScreen):
             self.stats_label.setText("Lidar: waiting for backend")
         elif not st.get("enabled", True):
             self.stats_label.setText("Lidar disabled in backend config")
+        elif not st.get("active", True):
+            self.stats_label.setText("Lidar off")
         elif st.get("connected"):
             self.stats_label.setText(f"Lidar {st.get('lidar_ip', '')}  ·  {st.get('points_per_s', 0):,} pts/s")
         else:
@@ -2257,27 +2249,30 @@ class LidarScreen(BaseScreen):
 
     def _empty_message(self):
         """Headline and hint for the empty view, from the backend and lidar status."""
-        test_hint = "or press TEST DATA to preview a simulated scene"
         if self.websocket is None or not self.websocket.is_connected():
-            return ("BACKEND DISCONNECTED", f"The view returns when the robot reconnects, {test_hint}")
+            return ("BACKEND DISCONNECTED", "The view returns when the robot reconnects")
         st = self._lidar_status
         if not st:
-            return ("WAITING FOR LIDAR STATUS", f"Asking the backend about the lidar, {test_hint}")
+            return ("WAITING FOR LIDAR STATUS", "Asking the backend about the lidar")
         if not st.get("enabled", True):
-            return ("LIDAR DISABLED", f"Enable the lidar in the backend hardware config, {test_hint}")
+            return ("LIDAR DISABLED", "Enable the lidar in the backend hardware config")
+        if not st.get("active", True):
+            return ("LIDAR OFF", "The lidar won't spin and auto-braking is off until it's switched on")
         if st.get("connected"):
             return ("WAITING FOR LIDAR DATA", "The lidar is connected and the first scan should appear shortly")
-        return ("NO LIDAR CONNECTED", f"Check the L2's power and Ethernet cable, {test_hint}")
+        return ("NO LIDAR CONNECTED", "Check the L2's power and Ethernet cable")
 
     def _camera_bearings(self) -> Optional[List[float]]:
         cam = self.camera_source
         if cam is None or not getattr(cam, "tracking_enabled", False):
             return None
+        if time.monotonic() - getattr(cam, "_last_people_time", 0.0) > CAMERA_PEOPLE_MAX_AGE_S:
+            return None
         pan = self.view.head_pan_deg
         return [pan + (p["cx"] - 0.5) * CAMERA_HFOV_DEG for p in (getattr(cam, "_last_people", None) or []) if "cx" in p]
 
     def _on_lidar_frame(self, data: bytes):
-        if self.test_button.isChecked() or not self.isVisible():
+        if not self.isVisible():
             return
         try:
             decoded = decode_frame(data)
@@ -2295,33 +2290,21 @@ class LidarScreen(BaseScreen):
         self._update_parked(extras.get("parked", False), now)
         self._last_live = now
         self._live_frames.append(points)
-        detections = detect_people(np.concatenate(self._live_frames), self._camera_bearings())
-        self.view.set_scan(points, detections, simulated=False)
+        detections = detect_people(np.concatenate(self._live_frames), self._camera_bearings(),
+                                   origin=(float(HEAD_POS[0]), float(HEAD_POS[1])))
+        self.view.set_scan(points, detections)
         self._scan_times.append(now)
         self._update_stats(len(points), self.view.tracked_count())
 
     def _tick(self):
         now = time.monotonic()
-        if self.test_button.isChecked() and now - self._last_scan >= SCAN_INTERVAL_S:
-            self._last_scan = now
-            t = now - self._sim_start
-            points, truth = self.simulator.scan(t)
-            self._apply_body_yaw(self.simulator.yaw)
-            self._update_parked(self.simulator.parked(t), now)
-            self._live_frames.append(points)
-            bearings = [math.degrees(math.atan2((d["box"][0] + d["box"][2]) / 2, (d["box"][1] + d["box"][3]) / 2))
-                        for d in truth if d.get("label") == "PERSON"]
-            detections = detect_people(np.concatenate(self._live_frames), bearings)
-            self.view.set_scan(points, detections, simulated=True)
-            self._scan_times.append(now)
-            self._update_stats(len(points), self.view.tracked_count())
-        elif self._last_live and now - self._last_live > LIVE_TIMEOUT_S:
+        if self._last_live and now - self._last_live > LIVE_TIMEOUT_S:
             self._last_live = 0.0
             self._live_frames.clear()
             self._scan_times.clear()
             self.view.clear()
             self._show_lidar_status()
-        if not self.test_button.isChecked() and not self._last_live:
+        if not self._last_live:
             self._poll_lidar_status(now)
             self.view.empty_message = self._empty_message()
         self.view.set_focus(self._focus_track(now))
@@ -2353,9 +2336,8 @@ class LidarScreen(BaseScreen):
     def showEvent(self, event):
         super().showEvent(event)
         self.frame_timer.start(FRAME_INTERVAL_MS)
-        if not self.test_button.isChecked():
-            self._show_lidar_status()
-            self._set_stream(True)
+        self._show_lidar_status()
+        self._set_stream(True)
 
     def hideEvent(self, event):
         self.frame_timer.stop()
