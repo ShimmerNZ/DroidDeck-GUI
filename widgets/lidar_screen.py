@@ -76,7 +76,7 @@ NOTICE_SECONDS = 5.0
 STATUS_POLL_S = 2.0
 
 FLOOR_HEIGHT = 0.06
-DOT_MIN_M = 0.02
+DOT_MIN_M = 0.03
 DOT_PER_M = 0.033
 DOT_MAX_M = 0.3
 DOT_LEVEL_RATIO = 1.12
@@ -135,6 +135,11 @@ RING_INSET_RAD = 0.15
 RING_LABEL_ANGLE_RAD = 0.55
 ZOOM_MIN_M = 3.5
 ZOOM_MAX_M = 20.0
+AUTO_FIT_FULL_M = 9.0
+AUTO_FIT_MARGIN = 1.15
+AUTO_FIT_MIN_M = 2.5
+AUTO_FIT_PERCENTILE = 90
+AUTO_FIT_EASE = 0.04
 DPAD_ZOOM_STEP = 0.85
 
 
@@ -418,6 +423,8 @@ class LidarSceneMixin:
         self.pitch = DEFAULT_PITCH
         self.distance = DEFAULT_DISTANCE
         self.auto_sway = True
+        self.auto_fit = True
+        self._fit_scale = 1.0
         self._yaw = 0.0
         self._drag_pos: Optional[QPointF] = None
         self.focus_track: Optional[int] = None
@@ -476,6 +483,25 @@ class LidarSceneMixin:
         if blocks.any():
             self.voxels.add(_dot_cells(pts[blocks]), now)
         self.voxels.expire(now, self.dot_life)
+        self._update_fit()
+
+    def _update_fit(self):
+        """How much of the preset view the surroundings need: the distance that covers most room dots
+        and every tracked person, as a fraction of AUTO_FIT_FULL_M (1 = the full preset view)."""
+        if not self.voxels:
+            return
+        centres, _ = _dot_centres(self.voxels.keys)
+        extent = float(np.percentile(np.hypot(centres[:, 0], centres[:, 1]), AUTO_FIT_PERCENTILE))
+        for tr in self.visible_tracks():
+            extent = max(extent, float(np.hypot(tr.display[0], tr.display[1])))
+        self._fit_scale = min(1.0, max(AUTO_FIT_MIN_M, extent) * AUTO_FIT_MARGIN / AUTO_FIT_FULL_M)
+
+    def _fit_goal(self):
+        """Camera distance and target for the current preset scaled to the surroundings."""
+        preset = VIEW_PRESETS[self.preset]
+        distance = max(ZOOM_MIN_M, preset["distance"] * self._fit_scale)
+        target = np.array(preset["target"], dtype=np.float64) * np.array([1.0, self._fit_scale, 1.0])
+        return distance, target
 
     def set_dot_life(self, life: float, now: float):
         """How long room dots stay. Ages are rescaled so every dot keeps its current brightness
@@ -606,9 +632,9 @@ class LidarSceneMixin:
         self.yaw_offset = 0.0
         self.pitch = preset["pitch"]
         if self.preset != "eye":
-            self.distance = preset["distance"]
-            self.target = np.array(preset["target"])
+            self.distance, self.target = self._fit_goal()
         self.auto_sway = True
+        self.auto_fit = True
         self.update()
 
     def next_view(self, step: int = 1) -> str:
@@ -633,6 +659,7 @@ class LidarSceneMixin:
             return
         self.distance = min(ZOOM_MAX_M, max(ZOOM_MIN_M, self.distance * factor))
         self.auto_sway = False
+        self.auto_fit = False
         self.update()
 
     def _init_touch(self):
@@ -681,6 +708,10 @@ class LidarSceneMixin:
         if self.preset == "eye":
             goal += math.radians(self.head_pan_deg)
         self._yaw += (goal - self._yaw) * CAMERA_EASE
+        if self.auto_fit and self.preset != "eye":
+            distance, target = self._fit_goal()
+            self.distance += (distance - self.distance) * AUTO_FIT_EASE
+            self.target = self.target + (target - self.target) * AUTO_FIT_EASE
         if self.preset == "eye":
             pos = HEAD_POS.astype(np.float64)
             fwd = np.array([math.sin(self._yaw) * math.cos(self.pitch), math.cos(self._yaw) * math.cos(self.pitch),
@@ -2111,7 +2142,8 @@ class LidarScreen(BaseScreen):
         new = LidarView()
         for attr in ("scans", "voxels", "tracks", "_next_track", "simulated", "last_scan_time", "preset", "target",
                      "yaw_offset", "pitch", "distance", "auto_sway", "_yaw", "focus_track", "proximity", "nearest_object",
-                     "empty_message", "scan_version", "sensor_pos", "head_pan_deg", "notice", "dot_life"):
+                     "empty_message", "scan_version", "sensor_pos", "head_pan_deg", "notice", "dot_life",
+                     "auto_fit", "_fit_scale"):
             setattr(new, attr, getattr(old, attr))
         self.card_layout.replaceWidget(old, new)
         old.hide()
