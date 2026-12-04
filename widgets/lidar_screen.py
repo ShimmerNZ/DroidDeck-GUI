@@ -4,8 +4,8 @@
 WALL-E Control System - 3D Lidar Surroundings Screen
 
 Shows the point cloud from the forward-facing Unitree L2 as a 3D scene with
-WALL-E in the middle. Static returns are drawn as glowing dots that grow with distance and are coloured by height, the floor as
-points, and tracked people as walking figures with trails and labels. TEST
+WALL-E in the middle. Static returns above the floor are drawn as dots that grow with distance and are coloured
+by height, and tracked people as walking figures with trails and labels. TEST
 DATA feeds the view from a simulated scene so it can be checked without the
 robot.
 """
@@ -76,11 +76,11 @@ NOTICE_SECONDS = 5.0
 STATUS_POLL_S = 2.0
 
 FLOOR_HEIGHT = 0.06
-DOT_MIN_M = 0.03
-DOT_PER_M = 0.033
-DOT_MAX_M = 0.3
+DOT_MIN_M = 0.02
+DOT_PER_M = 0.02
+DOT_MAX_M = 0.15
 DOT_LEVEL_RATIO = 1.12
-DOT_FILL = 0.85
+DOT_FILL = 0.7
 DOT_ALPHA = 0.6
 DOT_MAX_PX = 48.0
 DOT_HEIGHT_COLOURS = [(0.0, (230, 40, 30)), (0.35, (250, 130, 25)), (0.7, (245, 220, 40)),
@@ -106,6 +106,7 @@ TRAIL_SECONDS = 3.0
 POP_SECONDS = 0.8
 GLOW_DOWNSAMPLE = 4
 GLOW_STRENGTH = 0.35
+POINT_GLOW = False
 TIMING_LOG_INTERVAL_S = 3.0
 
 PALETTES = {
@@ -318,15 +319,6 @@ class DotStore:
         keep = now - self.times <= life
         if not keep.all():
             self.keys, self.times = self.keys[keep], self.times[keep]
-
-
-def _ramp(z: np.ndarray) -> np.ndarray:
-    """Colour by height from the palette ramp (0 to 2 m)."""
-    ramp = np.array(PALETTE["ramp"], dtype=np.float64)
-    t = np.clip(z / 2.0, 0, 0.999) * (len(ramp) - 1)
-    i = t.astype(int)
-    f = (t - i)[:, None]
-    return ramp[i] + (ramp[i + 1] - ramp[i]) * f
 
 
 def _splat(buf: np.ndarray, flat_index: np.ndarray, rgb: np.ndarray):
@@ -643,8 +635,8 @@ class LidarSceneMixin:
         return self.preset
 
     def _point_kinds(self):
-        """Floor returns form rings around the sensor that look like ripples from the eye view, so hide them there."""
-        return ("person",) if self.preset == "eye" else ("floor", "person")
+        """Raw points drawn on top of the dots: only people. Floor returns aren't drawn."""
+        return ("person",)
 
     def set_focus(self, track_id: Optional[int]):
         self.focus_track = track_id
@@ -701,9 +693,9 @@ class LidarSceneMixin:
         self.zoom(0.9 if event.angleDelta().y() > 0 else 1.1)
 
     def _camera(self, t: float):
-        sway = DRIFT_AMPLITUDE * math.sin(t * DRIFT_SPEED) if self.auto_sway else 0.0
-        if self.preset == "eye":
-            sway *= 0.4
+        sway = 0.0
+        if self.preset == "eye" and self.auto_sway:
+            sway = 0.4 * DRIFT_AMPLITUDE * math.sin(t * DRIFT_SPEED)
         goal = self.yaw_offset + sway
         if self.preset == "eye":
             goal += math.radians(self.head_pan_deg)
@@ -1126,7 +1118,7 @@ class LidarView(LidarSceneMixin, QWidget):
                     continue
                 sx, sy, _, scale, valid = self._project(cam, pts)
                 k = _fog(pts[:, :2])
-                rgb = np.tile(person, (len(pts), 1)) if kind == "person" else _ramp(pts[:, 2])
+                rgb = np.tile(person, (len(pts), 1)) if kind == "person" else _dot_colour(pts[:, 2])
                 rgb = _mix_fog(rgb, 0.45 + 0.55 * k) * np.clip(alpha_base * (0.4 + 0.75 * k), 0, 1)[:, None]
                 ix, iy = np.round(sx).astype(np.int64), np.round(sy).astype(np.int64)
                 size = np.clip(np.round(scale * 0.025), 1, 3).astype(np.int64)
@@ -1142,7 +1134,7 @@ class LidarView(LidarSceneMixin, QWidget):
                         cols += [rgb[sel]] * 3
                 flat_all += flat
                 cols_all += cols
-                if idx == n - 1:
+                if POINT_GLOW and idx == n - 1:
                     sel = ok & (k > 0.6)
                     glow_flat.append((iy[sel] // GLOW_DOWNSAMPLE) * gw + ix[sel] // GLOW_DOWNSAMPLE)
                     glow_cols.append(rgb[sel] * GLOW_STRENGTH)
@@ -1158,7 +1150,8 @@ class LidarView(LidarSceneMixin, QWidget):
 
         painter.setCompositionMode(QPainter.CompositionMode.CompositionMode_Plus)
         painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
-        painter.drawImage(QRectF(0, 0, w, h), self._to_image(glow))
+        if POINT_GLOW:
+            painter.drawImage(QRectF(0, 0, w, h), self._to_image(glow))
         painter.drawImage(QRectF(0, 0, w, h), self._to_image(buf))
         painter.setCompositionMode(QPainter.CompositionMode.CompositionMode_SourceOver)
 
@@ -1255,7 +1248,7 @@ MESH_STRIDE = 40
 BLOOM = True
 BLOOM_STRENGTH = 0.9
 FLOOR_REFLECTION = True
-REFLECTION_DIM = 0.22
+REFLECTION_DIM = 0.1
 CAMERA_CONE_LENGTH_M = 6.5
 
 VERTEX_SHADER = """
@@ -1645,11 +1638,11 @@ class LidarGLView(LidarSceneMixin, QOpenGLWidget):
                 if len(pts) == 0:
                     continue
                 k = _fog(pts[:, :2])
-                rgb = np.tile(person, (len(pts), 1)) if kind == "person" else _ramp(pts[:, 2])
+                rgb = np.tile(person, (len(pts), 1)) if kind == "person" else _dot_colour(pts[:, 2])
                 rgb = _mix_fog(rgb, 0.45 + 0.55 * k) / 255.0
                 alpha = np.clip(alpha_base * (0.4 + 0.75 * k), 0, 1)
                 cores.append(_verts(pts, np.concatenate([rgb, alpha[:, None]], axis=1), 0.025))
-                if idx == n - 1:
+                if POINT_GLOW and idx == n - 1:
                     sel = k > 0.6
                     glows.append(_verts(pts[sel], np.concatenate([rgb[sel], (alpha[sel] * GLOW_STRENGTH)[:, None]], axis=1), 0.12))
         core = np.concatenate(cores) if cores else None
@@ -1925,7 +1918,7 @@ class LidarGLView(LidarSceneMixin, QOpenGLWidget):
         gl.glDepthMask(True)
         gl.glDisable(GL_DEPTH_TEST)
 
-        if self.bloom_ok and self.post_program is not None and self.scans:
+        if POINT_GLOW and self.bloom_ok and self.post_program is not None and self.scans:
             t1 = time.perf_counter()
             try:
                 self._render_bloom([
