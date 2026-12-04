@@ -76,7 +76,9 @@ NOTICE_SECONDS = 5.0
 STATUS_POLL_S = 2.0
 
 FLOOR_HEIGHT = 0.06
-VOXEL_SIZE = 0.2
+VOXEL_SIZE = 0.1
+VOXEL_GAP = 0.1
+CEILING_HIDE_M = 2.2
 VOXEL_LIFETIME_S = 1.5
 FOG_NEAR_M = 2.5
 FOG_RANGE_M = 13.0
@@ -394,8 +396,9 @@ class LidarSceneMixin:
                 sector = ((ang + math.pi) / (2 * math.pi) * PROXIMITY_SECTORS).astype(int) % PROXIMITY_SECTORS
                 np.minimum.at(self.proximity, sector, dist[close] - ROBOT_RADIUS_M)
 
-        if static.any():
-            keys = np.unique(np.floor(pts[static] / VOXEL_SIZE).astype(np.int32), axis=0)
+        blocks = static & (pts[:, 2] <= CEILING_HIDE_M)
+        if blocks.any():
+            keys = np.unique(np.floor(pts[blocks] / VOXEL_SIZE).astype(np.int32), axis=0)
             for k in map(tuple, keys):
                 self.voxels[k] = now
         self.voxels = {k: t for k, t in self.voxels.items() if now - t <= VOXEL_LIFETIME_S}
@@ -960,7 +963,7 @@ class LidarView(LidarSceneMixin, QWidget):
         ages = now - np.array(list(self.voxels.values()))
         life = np.clip(1 - ages / VOXEL_LIFETIME_S, 0, 1)
         o = keys * VOXEL_SIZE
-        s = VOXEL_SIZE - 0.02
+        s = VOXEL_SIZE * (1 - VOXEL_GAP)
         k = _fog(o[:, :2] + s / 2)
         cam_pos = cam[0]
 
@@ -1502,7 +1505,7 @@ class LidarGLView(LidarSceneMixin, QOpenGLWidget):
         keys = np.array(list(self.voxels.keys()), dtype=np.float64)
         seen = np.array(list(self.voxels.values())) - self._start
         o = keys * VOXEL_SIZE
-        s = VOXEL_SIZE - 0.02
+        s = VOXEL_SIZE * (1 - VOXEL_GAP)
         k = _fog(o[:, :2] + s / 2)
         cam_pos = cam[0]
         ik = keys.astype(np.int64) + 512
@@ -1541,7 +1544,7 @@ class LidarGLView(LidarSceneMixin, QOpenGLWidget):
         if self._points_cache[0] != self.scan_version:
             core, glow = self._point_geometry()
             self._points_cache = (self.scan_version, core, glow, self._proximity_geometry())
-        side = VOXEL_SIZE - 0.02
+        side = VOXEL_SIZE * (1 - VOXEL_GAP)
         cell = tuple(np.floor(cam[0][:2] / VOXEL_SIZE).astype(int)) + tuple(np.floor((cam[0][:2] - side) / VOXEL_SIZE).astype(int))
         key = (self.scan_version, cell)
         if self._blocks_cache[0] != key:
