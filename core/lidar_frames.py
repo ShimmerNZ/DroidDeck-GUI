@@ -23,6 +23,9 @@ FLAG_ZLIB = 1
 FLAG_YAW = 2
 FLAG_HEAD = 4
 FLAG_PARKED = 8
+FLAG_BRAKE = 16
+FLAG_BRAKE_LIMITING = 32
+BRAKE_GAP_CLEAR = 0xFFFF
 
 CELL_M = 0.15
 MIN_Z_M = 0.05
@@ -58,7 +61,9 @@ except Exception:
 def decode_frame(data: bytes) -> Optional[Tuple[int, float, np.ndarray, Dict]]:
     """(sequence, timestamp, points Nx3 in metres, extras) from one binary frame, or None if it isn't one.
     extras holds "yaw" (body heading, radians) and "head" ((pan degrees, tilt -1..1)) when the frame has them,
-    and "parked" (True while the backend knows WALL-E is standing still)."""
+    "parked" (True while the backend knows WALL-E is standing still), and "brake_gap" while auto-braking
+    is watching: metres left before it stops forward drive (0 = won't move forward), or None for a clear path,
+    with "brake_limiting" True while it would hold forward drive below full speed."""
     header = FRAME_MAGICS.get(bytes(data[:4]))
     if header is None or len(data) < header.size:
         return None
@@ -72,6 +77,9 @@ def decode_frame(data: bytes) -> Optional[Tuple[int, float, np.ndarray, Dict]]:
         if flags & FLAG_HEAD:
             extras["head"] = (float(pan), float(tilt))
         extras["parked"] = bool(flags & FLAG_PARKED)
+        if flags & FLAG_BRAKE:
+            extras["brake_gap"] = None if fields[5] == BRAKE_GAP_CLEAR else fields[5] / 100.0
+            extras["brake_limiting"] = bool(flags & FLAG_BRAKE_LIMITING)
     payload = data[header.size:]
     if flags & FLAG_ZLIB:
         payload = zlib.decompress(payload)

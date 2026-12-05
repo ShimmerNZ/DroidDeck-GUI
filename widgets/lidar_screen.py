@@ -1993,6 +1993,8 @@ class LidarScreen(BaseScreen):
                     self.websocket.register_binary_handler(magic, self._on_lidar_frame)
             self.websocket.connected.connect(self._on_reconnected)
         self._parked_since = None
+        self._brake = "off"
+        self._brake_limiting = False
         self._last_status_request = 0.0
         self._scan_times: deque = deque(maxlen=20)
 
@@ -2013,6 +2015,7 @@ class LidarScreen(BaseScreen):
         self.title_label.setFont(px_font(14, bold=True, spacing=1.5))
         self.stats_label = QLabel("Lidar: waiting for backend")
         self.stats_label.setFont(px_font(13))
+        self.stats_label.setTextFormat(Qt.TextFormat.RichText)
         self.stats_label.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
 
         self.active_button = QPushButton("LIDAR: ON")
@@ -2288,6 +2291,8 @@ class LidarScreen(BaseScreen):
             self._apply_body_yaw(extras["yaw"])
         now = time.monotonic()
         self._update_parked(extras.get("parked", False), now)
+        self._brake = extras["brake_gap"] if "brake_gap" in extras else "off"
+        self._brake_limiting = bool(extras.get("brake_limiting"))
         self._last_live = now
         self._live_frames.append(points)
         detections = detect_people(np.concatenate(self._live_frames), self._camera_bearings(),
@@ -2300,6 +2305,7 @@ class LidarScreen(BaseScreen):
         now = time.monotonic()
         if self._last_live and now - self._last_live > LIVE_TIMEOUT_S:
             self._last_live = 0.0
+            self._brake = "off"
             self._live_frames.clear()
             self._scan_times.clear()
             self.view.clear()
@@ -2324,8 +2330,25 @@ class LidarScreen(BaseScreen):
         closest = self._closest_text()
         self.stats_label.setText(f"{n_people} tracked  ·  {closest}{self.view.fps():.0f} fps")
 
+    @staticmethod
+    def _brake_span(text: str, colour) -> str:
+        """Brake value coloured by what auto-brake is doing: red stopped, amber slowing, green full speed."""
+        r, g, b = (int(c) for c in colour[:3])
+        return f'<span style="color: rgb({r}, {g}, {b}); font-weight: 600;">{text}</span>'
+
     def _closest_text(self) -> str:
-        """Closest object or person, measured from WALL-E's centre like the figure labels."""
+        """The auto-brake gap while auto-braking is watching (0 = forward drive stopped), otherwise the
+        closest object or person measured from WALL-E's centre like the figure labels."""
+        if self._brake != "off":
+            if self._brake is None:
+                return f"brake: {self._brake_span('path clear', PALETTE['person'])}  ·  "
+            if self._brake <= 0.0:
+                colour = BLIND_DANGER
+            elif self._brake_limiting:
+                colour = PALETTE["unknown"]
+            else:
+                colour = PALETTE["person"]
+            return f"brake: {self._brake_span(f'{self._brake:.2f} m', colour)}  ·  "
         obj, person = self.view.nearest_object, self.view.nearest_person()
         if person is not None and (obj is None or person <= obj):
             return f"closest: person {person:.1f} m  ·  "
