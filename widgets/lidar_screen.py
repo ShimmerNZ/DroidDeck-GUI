@@ -1003,17 +1003,6 @@ class LidarSceneMixin:
         for tr in sorted(self.visible_tracks(), key=lambda t: -float(np.linalg.norm(t.display - cam[0][:2]))):
             self._draw_figure(painter, cam, tr, dt)
 
-    def _draw_sensor_pulse(self, painter: QPainter, cam, now: float):
-        age = now - self.last_scan_time
-        s = self._p1(cam, tuple(self.sensor_pos))
-        if s and age < SCAN_INTERVAL_S and self.scans:
-            grad = QRadialGradient(s[0], s[1], 26)
-            grad.setColorAt(0, _rgb(PALETTE["accent"], 204 * (1 - age / SCAN_INTERVAL_S)))
-            grad.setColorAt(1, _rgb(PALETTE["accent"], 0))
-            painter.setCompositionMode(QPainter.CompositionMode.CompositionMode_Plus)
-            painter.fillRect(QRectF(s[0] - 26, s[1] - 26, 52, 52), QBrush(grad))
-            painter.setCompositionMode(QPainter.CompositionMode.CompositionMode_SourceOver)
-
     def _log_timings(self, now: float):
         if now - self._last_timing_log < TIMING_LOG_INTERVAL_S or not self.scans or not self._timed_frames:
             return
@@ -1202,7 +1191,6 @@ class LidarView(LidarSceneMixin, QWidget):
         sp = self.sensor_pos
         self._draw_box(painter, cam, (sp[0] - 0.05, sp[1] - 0.05, sp[2] - 0.06), (sp[0] + 0.05, sp[1] + 0.05, sp[2] + 0.06),
                        QColor(20, 20, 22), QColor(20, 20, 22), QColor(95, 211, 255, 230))
-        self._draw_sensor_pulse(painter, cam, now)
 
     def paintEvent(self, event):
         now = time.monotonic()
@@ -1961,7 +1949,6 @@ class LidarGLView(LidarSceneMixin, QOpenGLWidget):
         self._timed("trails", self._draw_trails_and_rings, painter, cam, now)
         self._timed("beam", self._draw_focus_beam, painter, cam, now)
         self._timed("figures", self._draw_figures, painter, cam, dt)
-        self._timed("pulse", self._draw_sensor_pulse, painter, cam, now)
         self._timed("rings", self._draw_ring_labels, painter, cam)
         self._timed("overlay", self._draw_overlay, painter)
         painter.end()
