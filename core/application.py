@@ -16,6 +16,7 @@ from .websocket_manager import WebSocketManager
 from .theme_manager import theme_manager
 from .battery import battery_profile
 from .utils import MemoryManager, error_boundary
+from .restart import bridge_done
 from widgets.top_bar import TopBar
 from widgets.home_screen import HomeScreen
 from widgets.camera_screen import CameraFeedScreen  
@@ -43,6 +44,7 @@ class DroidDeckApplication(QMainWindow):
         self.splash.raise_()
         self.splash.activateWindow()
         QApplication.processEvents()
+        bridge_done()
         
         # Define initialization steps with messages and methods
         self.init_steps = [

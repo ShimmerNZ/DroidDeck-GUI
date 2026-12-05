@@ -11,7 +11,7 @@ import pygame
 from PyQt6.QtWidgets import QApplication
 
 from core.application import DroidDeckApplication
-from core.restart import restart_exit_code
+from core.restart import exit_process, restart_exit_code
 
 
 def setup_steamdeck_audio():
@@ -85,17 +85,17 @@ def main():
         droid_deck_app = DroidDeckApplication()
         
         print("DroidDeck application started successfully")
-        sys.exit(restart_exit_code(app.exec()))
-        
+        code = restart_exit_code(app.exec())
+
     except Exception as e:
         print(f"Failed to start DroidDeck application: {e}")
-        sys.exit(1)
-    finally:
-        # Clean up audio on exit
-        try:
-            pygame.mixer.quit()
-        except:
-            pass
+        code = 1
+
+    try:
+        pygame.mixer.quit()
+    except Exception:
+        pass
+    exit_process(code)
 
 if __name__ == "__main__":
     main()
