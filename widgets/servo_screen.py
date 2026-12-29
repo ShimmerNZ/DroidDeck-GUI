@@ -36,8 +36,8 @@ LIST_ROW_SPACING = 4
 CARD_OBJECT_NAME = "servo_card"
 
 # Pulse width limits (microseconds) and stepper button increments
-PULSE_MIN = 800
-PULSE_MAX = 2200
+PULSE_MIN = 500
+PULSE_MAX = 2500
 PULSE_STEP = 10
 LONG_PRESS_MULTIPLIER = 5
 NEMA_NUDGE_CM = 0.5

@@ -38,6 +38,8 @@ LIST_ROW_SPACING = 4
 
 CARD_OBJECT_NAME = "controller_card"
 
+PULSE_MIN = 500
+PULSE_MAX = 2500
 PULSE_STEP = 10
 LONG_PRESS_MULTIPLIER = 5
 JOYSTICK_BEHAVIORS = ("joystick_pair", "differential_tracks")
@@ -1939,10 +1941,10 @@ class ControllerConfigScreen(BaseScreen):
         tiles = QHBoxLayout()
         tiles.setSpacing(12)
         self._add_field("POSITION 1 · RELEASED", self._stepper_tile(
-            config.get('position_1', 1000), 800, 2200,
+            config.get('position_1', 1000), PULSE_MIN, PULSE_MAX,
             lambda v: self._update_row_config(row_data, 'position_1', v)), tiles)
         self._add_field("POSITION 2 · HELD", self._stepper_tile(
-            config.get('position_2', 2000), 800, 2200,
+            config.get('position_2', 2000), PULSE_MIN, PULSE_MAX,
             lambda v: self._update_row_config(row_data, 'position_2', v)), tiles)
         self.params_layout.addLayout(tiles)
 
