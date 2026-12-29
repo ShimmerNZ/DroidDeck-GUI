@@ -16,8 +16,8 @@ from collections import deque
 from typing import Dict, List, Optional
 
 import numpy as np
-from PyQt6.QtCore import QEvent, QPointF, QRectF, Qt, QTimer, pyqtSignal
-from PyQt6.QtGui import (QBrush, QColor, QEventPoint, QFont, QLinearGradient, QPainter, QPainterPath, QPen, QPixmap,
+from PyQt6.QtCore import QPointF, QRectF, Qt, QTimer, pyqtSignal
+from PyQt6.QtGui import (QBrush, QColor, QFont, QLinearGradient, QPainter, QPainterPath, QPen, QPixmap,
                          QMatrix4x4, QPolygonF, QRadialGradient, QVector2D, QVector3D, QVector4D)
 from PyQt6.QtOpenGL import (QOpenGLBuffer, QOpenGLFramebufferObject, QOpenGLFramebufferObjectFormat, QOpenGLShader,
                             QOpenGLShaderProgram, QOpenGLVersionFunctionsFactory, QOpenGLVersionProfile,
@@ -105,9 +105,17 @@ CLEAR_EL_BINS = 60
 CLEAR_MARGIN_M = 0.4
 CLEAR_MIN_AGE_S = 0.25
 CLEAR_MIN_BINS = 5
-FOG_NEAR_M = 2.5
-FOG_RANGE_M = 13.0
-FOG_FLOOR = 0.28
+# Dots dim with distance from WALL-E, down to FADE_DIM of full brightness at the far side of the room.
+# The far side is where FADE_PERCENTILE of the dots are closer, eased over FADE_SETTLE_S so stray readings
+# and doorways don't swing it. Fading starts FADE_START of the way there
+FADE_DIM = 0.35
+FADE_START = 0.2
+FADE_PERCENTILE = 95
+FADE_SETTLE_S = 3.0
+FADE_FAR_MIN_M = 1.5
+FADE_FAR_MAX_M = 10.0
+# The top view is a map, so it keeps a fixed, slight fade: start and end distance, and brightness at the end
+FADE_TOP = (2.5, 11.86, 0.64)
 TRACK_MATCH_M = 0.8
 TRACK_VISIBLE_S = 1.0
 TRACK_KEEP_S = 2.5
@@ -173,11 +181,6 @@ AUTO_FIT_MIN_M = 2.5
 AUTO_FIT_PERCENTILE = 90
 AUTO_FIT_EASE = 0.04
 DPAD_ZOOM_STEP = 0.85
-DRAG_ZOOM_PER_PX = 0.005
-PINCH_MIN_PX = 40.0
-TAP_MAX_MOVE_PX = 12.0
-DOUBLE_TAP_S = 0.4
-TOUCH_EVENTS = (QEvent.Type.TouchBegin, QEvent.Type.TouchUpdate, QEvent.Type.TouchEnd, QEvent.Type.TouchCancel)
 
 
 def _read_mtl_colours(path: str) -> Dict[str, tuple]:
@@ -278,17 +281,6 @@ def load_obj_mesh(path: str, max_triangles: int = MODEL_MAX_TRIANGLES) -> Option
 
 def _rgb(c, alpha: int = 255) -> QColor:
     return QColor(int(c[0]), int(c[1]), int(c[2]), int(max(0, min(255, alpha))))
-
-
-def _fog(xy: np.ndarray) -> np.ndarray:
-    """Brightness factor by horizontal distance from the sensor: 1 close by, fading with range."""
-    d = np.hypot(xy[..., 0] - SENSOR_POS[0], xy[..., 1] - SENSOR_POS[1])
-    return np.clip(1 - (d - FOG_NEAR_M) / FOG_RANGE_M, FOG_FLOOR, 1.0)
-
-
-def _mix_fog(rgb: np.ndarray, k: np.ndarray) -> np.ndarray:
-    fog = np.array(PALETTE["fog"], dtype=np.float64)
-    return fog + (rgb - fog) * k[..., None]
 
 
 def _dot_size(distance: np.ndarray) -> np.ndarray:
@@ -489,6 +481,8 @@ class LidarSceneMixin:
         self.distance = DEFAULT_DISTANCE
         self.auto_fit = True
         self._fit_scale = 1.0
+        self._fade_goal: Optional[float] = None
+        self._fade_far: Optional[float] = None
         self._yaw = 0.0
         self._drag_pos: Optional[QPointF] = None
         self.focus_track: Optional[int] = None
@@ -685,15 +679,32 @@ class LidarSceneMixin:
 
     def _update_fit(self):
         """How much of the preset view the surroundings need: the distance that covers most room dots
-        and every tracked person, as a fraction of AUTO_FIT_FULL_M (1 = the full preset view)."""
+        and every tracked person, as a fraction of AUTO_FIT_FULL_M (1 = the full preset view).
+        Also measures how far away the far side of the room is, for the distance fade."""
         if not self.voxels:
             return
         centres, _ = _dot_centres(self.voxels.keys)
-        extent = float(np.percentile(np.hypot(centres[:, 0] - self.pose[0], centres[:, 1] - self.pose[1]),
-                                     AUTO_FIT_PERCENTILE))
+        dist = np.hypot(centres[:, 0] - self.pose[0], centres[:, 1] - self.pose[1])
+        extent, far = (float(d) for d in np.percentile(dist, (AUTO_FIT_PERCENTILE, FADE_PERCENTILE)))
+        self._fade_goal = min(FADE_FAR_MAX_M, max(FADE_FAR_MIN_M, far))
         for tr in self.visible_tracks():
             extent = max(extent, float(np.hypot(tr.display[0], tr.display[1])))
         self._fit_scale = min(1.0, max(AUTO_FIT_MIN_M, extent) * AUTO_FIT_MARGIN / AUTO_FIT_FULL_M)
+
+    def _advance_fade(self, dt: float):
+        """Ease the distance fade towards the size of the room."""
+        if self._fade_goal is None:
+            return
+        if self._fade_far is None:
+            self._fade_far = self._fade_goal
+        self._fade_far += (self._fade_goal - self._fade_far) * min(1.0, dt / FADE_SETTLE_S)
+
+    def _dot_fade(self):
+        """(start distance, end distance, brightness at the end) of the distance fade in this view."""
+        if self.preset == "top":
+            return FADE_TOP
+        far = self._fade_far or FADE_FAR_MAX_M
+        return far * FADE_START, far, FADE_DIM
 
     def _fit_goal(self):
         """Camera distance and target for the current preset scaled to the surroundings."""
@@ -777,6 +788,7 @@ class LidarSceneMixin:
             tr.advance(now, dt)
         self._advance_pose(now, dt)
         self._advance_head(now)
+        self._advance_fade(dt)
         self._advance_strip(dt)
 
     def nearest_person(self) -> Optional[float]:
@@ -791,6 +803,7 @@ class LidarSceneMixin:
         self.scan_version += 1
         self.nearest_object = None
         self._past = np.empty(0, dtype=np.int64)
+        self._fade_goal = self._fade_far = None
         self.brake = None
         self._strip_reach = 0.0
         self.update()
@@ -828,70 +841,15 @@ class LidarSceneMixin:
         self.auto_fit = False
         self.update()
 
-    def _init_touch(self):
-        self._pinch_span: Optional[float] = None
-        self._pinched = False
-        self._touch_start: Optional[QPointF] = None
-        self._last_tap = 0.0
-        self.setAttribute(Qt.WidgetAttribute.WA_AcceptTouchEvents)
-
-    def event(self, event):
-        if event.type() in TOUCH_EVENTS:
-            self._on_touch(event)
-            event.accept()
-            return True
-        return super().event(event)
-
-    def _on_touch(self, event):
-        """One finger drags, two pinch to zoom, and a double tap resets the view. Once a second finger
-        lands, dragging waits until all fingers are lifted."""
-        kind = event.type()
-        down = [p.position() for p in event.points() if p.state() != QEventPoint.State.Released]
-        if kind == QEvent.Type.TouchBegin:
-            self._pinched = False
-            self._pinch_span = None
-            self._touch_start = self._drag_pos = down[0] if down else None
-        if kind in (QEvent.Type.TouchEnd, QEvent.Type.TouchCancel) or not down:
-            if kind == QEvent.Type.TouchEnd and self._touch_start is not None and not self._pinched:
-                now = time.monotonic()
-                if now - self._last_tap < DOUBLE_TAP_S:
-                    self.reset_view()
-                    now = 0.0
-                self._last_tap = now
-            self._touch_start = self._drag_pos = self._pinch_span = None
-            return
-        if len(down) >= 2:
-            self._pinched = True
-            gap = down[1] - down[0]
-            span = max(PINCH_MIN_PX, math.hypot(gap.x(), gap.y()))
-            if self._pinch_span is not None:
-                self.zoom(self._pinch_span / span)
-            self._pinch_span = span
-            return
-        self._pinch_span = None
-        if self._pinched or self._drag_pos is None:
-            return
-        if self._touch_start is not None:
-            moved = down[0] - self._touch_start
-            if math.hypot(moved.x(), moved.y()) < TAP_MAX_MOVE_PX:
-                return
-            self._touch_start = None
-            self._drag_pos = down[0]
-            return
-        self._drag_to(down[0])
-
     def mouseMoveEvent(self, event):
         if self._drag_pos is not None:
             self._drag_to(event.position())
 
     def _drag_to(self, pos: QPointF):
-        """Orbit the chase view, or zoom the top view (up is closer). The eye view only follows the head."""
+        """Orbit the chase view. The top view stays the right way up and the eye view follows the head."""
         delta = pos - self._drag_pos
         self._drag_pos = pos
-        if self.preset == "eye":
-            return
-        if self.preset == "top":
-            self.zoom(math.exp(delta.y() * DRAG_ZOOM_PER_PX))
+        if self.preset != "chase":
             return
         self.yaw_offset += delta.x() * 0.006
         self.pitch = min(1.35, max(0.12, self.pitch + delta.y() * 0.004))
@@ -1248,7 +1206,6 @@ class LidarView(LidarSceneMixin, QWidget):
     def __init__(self, parent=None):
         QWidget.__init__(self, parent)
         self._init_scene()
-        self._init_touch()
 
     def _draw_background(self, painter: QPainter, cam):
         painter.drawPixmap(0, 0, self._cached_layers()[0])
@@ -1272,37 +1229,34 @@ class LidarView(LidarSceneMixin, QWidget):
             self._floor_polygon(painter, cam, quad, fill, fill)
 
     def _draw_blocks(self, painter: QPainter, cam, now: float):
-        """Room dots: squares whose real size grows with distance, coloured by height, faded by age."""
+        """Room dots: squares whose real size grows with distance, coloured by height, faded by age and distance."""
         if not self.voxels:
             return
         ages = now - self.voxels.times
         life = np.clip((1 - ages / self.dot_life) / (1 - DOT_FADE_FROM), 0, 1)
         centres, cell = self._dots_in_view()
-        k = _fog(centres[:, :2])
+        near, far, dim = self._dot_fade()
+        light = 1 - (1 - dim) * np.clip((np.hypot(centres[:, 0], centres[:, 1]) - near) / (far - near), 0, 1)
         sx, sy, _, scale, valid = self._project(cam, centres)
         size = np.clip(scale * cell * DOT_FILL, 1.0, self._dot_max_px())
-        strength = life * (0.4 + 0.6 * k)
+        strength = life * light
         bucket = np.clip((strength * 8).astype(int), 0, 7)
         top = DOT_HEIGHT_COLOURS[-1][0]
         band = np.clip((centres[:, 2] / top * 12).astype(int), 0, 11)
-        tone = 0.5 + 0.5 * k
         ok = valid & (strength > 0.01)
 
         paths: Dict[tuple, QPainterPath] = {}
-        tones: Dict[tuple, List[float]] = {}
         for j in np.nonzero(ok)[0]:
             key = (int(band[j]), int(bucket[j]))
             h = size[j] / 2
             paths.setdefault(key, QPainterPath()).addRect(QRectF(sx[j] - h, sy[j] - h, size[j], size[j]))
-            tones.setdefault(key, []).append(tone[j])
 
         painter.setRenderHint(QPainter.RenderHint.Antialiasing, False)
         painter.setPen(Qt.PenStyle.NoPen)
         for (band_i, b), path in paths.items():
             path.setFillRule(Qt.FillRule.WindingFill)
             base = _dot_colour(np.array([(band_i + 0.5) / 12 * top]))[0]
-            col = _mix_fog(base, np.array(np.mean(tones[(band_i, b)])))
-            painter.setBrush(_rgb(col, 255 * (b + 0.5) / 8))
+            painter.setBrush(_rgb(base, 255 * (b + 0.5) / 8))
             painter.drawPath(path)
         painter.setBrush(Qt.BrushStyle.NoBrush)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
@@ -1437,13 +1391,16 @@ uniform float u_max_size;
 uniform float u_now;
 uniform float u_life;
 uniform float u_fade_from;
+uniform vec2 u_here;
+uniform vec3 u_dim;
 varying vec3 v_col;
 varying float v_depth;
 void main() {
     gl_Position = u_mvp * vec4(a_pos, 1.0);
     float age = clamp((u_now - a_seen) / u_life, 0.0, 1.0);
     float keep = 1.0 - smoothstep(u_fade_from, 1.0, age);
-    v_col = mix(u_fog, a_col, keep);
+    float reach = clamp((distance(a_pos.xy, u_here) - u_dim.x) / (u_dim.y - u_dim.x), 0.0, 1.0);
+    v_col = mix(u_fog, a_col, keep * mix(1.0, u_dim.z, reach));
     v_depth = dot(u_depth, vec4(a_pos, 1.0));
     float size = a_size * (0.35 + 0.65 * keep) * u_focal / max(gl_Position.w, 0.1);
     gl_PointSize = clamp(size, 1.5, u_max_size);
@@ -1637,7 +1594,6 @@ class LidarGLView(LidarSceneMixin, QOpenGLWidget):
     def __init__(self, parent=None):
         QOpenGLWidget.__init__(self, parent)
         self._init_scene(MODEL_MAX_TRIANGLES_GL)
-        self._init_touch()
         self.gl = None
         self.line_program = None
         self.dot_program = None
@@ -1815,10 +1771,9 @@ class LidarGLView(LidarSceneMixin, QOpenGLWidget):
         if not self.voxels:
             return None
         centres, cell = _dot_centres(self.voxels.keys)
-        k = _fog(to_robot(centres, self.pose)[:, :2])
         out = np.empty((len(centres), 8), dtype=np.float32)
         out[:, :3] = centres
-        out[:, 3:6] = _mix_fog(_dot_colour(centres[:, 2]), 0.5 + 0.5 * k) / 255.0
+        out[:, 3:6] = _dot_colour(centres[:, 2]) / 255.0
         out[:, 6] = cell * DOT_FILL
         out[:, 7] = self.voxels.times - self._start
         return out
@@ -1960,6 +1915,8 @@ class LidarGLView(LidarSceneMixin, QOpenGLWidget):
         p.setUniformValue("u_now", float(now - self._start))
         p.setUniformValue("u_life", float(self.dot_life))
         p.setUniformValue("u_fade_from", float(DOT_FADE_FROM))
+        p.setUniformValue("u_here", QVector2D(float(self.shown_pose[0]), float(self.shown_pose[1])))
+        p.setUniformValue("u_dim", self._qvec(self._dot_fade()))
         buf = self._buffer_for("dots", data)
         self._attributes(p, ((0, 0, 3), (1, 12, 3), (2, 24, 1), (3, 28, 1)), DOT_STRIDE)
         self.gl.glDrawArrays(GL_POINTS, 0, len(data))
@@ -2335,7 +2292,8 @@ class LidarScreen(BaseScreen):
         for attr in ("has_scan", "voxels", "tracks", "_next_track", "last_scan_time", "preset", "target",
                      "yaw_offset", "pitch", "distance", "_yaw", "focus_track", "proximity", "nearest_object",
                      "empty_message", "scan_version", "sensor_pos", "head_pan_deg", "head_tilt",
-                     "_head_glide", "notice", "dot_life", "auto_fit", "_fit_scale", "pose", "shown_pose", "_lead", "pose_speed", "brake", "strip"):
+                     "_head_glide", "notice", "dot_life", "auto_fit", "_fit_scale", "_fade_goal",
+                     "_fade_far", "pose", "shown_pose", "_lead", "pose_speed", "brake", "strip"):
             setattr(new, attr, getattr(old, attr))
         self.card_layout.replaceWidget(old, new)
         old.hide()
