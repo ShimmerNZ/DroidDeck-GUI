@@ -26,6 +26,7 @@ from PyQt6.QtOpenGLWidgets import QOpenGLWidget
 from PyQt6.QtWidgets import QFrame, QHBoxLayout, QLabel, QPushButton, QVBoxLayout, QWidget
 
 from core.logger import get_logger
+from core.lidar_ceiling import CeilingFinder
 from core.lidar_frames import FRAME_MAGICS, decode_frame, detect_people
 from core.lidar_motion import RoomTracker, to_robot, to_room, wrap_angle
 from core.theme_manager import theme_manager
@@ -72,10 +73,6 @@ HEAD_GLIDE_MAX_S = 0.25
 CAMERA_HFOV_DEG = 66.0
 ATTENTION_MATCH_DEG = 12.0
 ATTENTION_TIMEOUT_S = 5.0
-PROXIMITY_RANGE_M = 1.2
-PROXIMITY_DANGER_M = 0.5
-PROXIMITY_SECTORS = 48
-ROBOT_RADIUS_M = 0.55
 OBSTACLE_MAX_Z_M = 1.5
 LIVE_TIMEOUT_S = 3.0
 LIVE_DETECT_FRAMES = 3
@@ -95,7 +92,11 @@ DOT_MAX_PX = 48.0
 DOT_MAX_PX_EYE = 16.0
 DOT_HEIGHT_COLOURS = [(0.0, (230, 40, 30)), (0.35, (250, 130, 25)), (0.7, (245, 220, 40)),
                       (1.1, (90, 220, 60)), (1.6, (40, 200, 210)), (2.2, (50, 90, 240))]
-CEILING_HIDE_M = 2.2
+# Dots are kept up to just below the ceiling, or to any height outside. Each view then hides what would cover
+# WALL-E: (height shown up to a distance from him, that distance, how much higher per metre beyond it)
+HEIGHT_LIMITS = {"chase": (2.2, 1.5, 1.0), "top": (2.2, 0.0, 0.0), "eye": (100.0, 0.0, 0.0)}
+# Below this height only horizontal distance sets a dot's size, above it the height counts too
+DOT_FLAT_Z_M = 2.2
 VOXEL_LIFETIME_S = 1.5
 PARKED_LIFETIME_S = 5.0
 PARKED_SETTLE_S = 1.0
@@ -285,6 +286,11 @@ def _rgb(c, alpha: int = 255) -> QColor:
 
 def _dot_size(distance: np.ndarray) -> np.ndarray:
     return np.clip(distance * DOT_PER_M, DOT_MIN_M, DOT_MAX_M)
+
+
+def _dot_distance(pts: np.ndarray) -> np.ndarray:
+    """Distance from the robot that sets a dot's size, for robot frame points."""
+    return np.sqrt(pts[:, 0] ** 2 + pts[:, 1] ** 2 + np.maximum(0.0, pts[:, 2] - DOT_FLAT_Z_M) ** 2)
 
 
 def _dot_cells(pts: np.ndarray, distance: np.ndarray) -> np.ndarray:
@@ -486,7 +492,7 @@ class LidarSceneMixin:
         self._yaw = 0.0
         self._drag_pos: Optional[QPointF] = None
         self.focus_track: Optional[int] = None
-        self.proximity = np.full(PROXIMITY_SECTORS, np.inf)
+        self.ceiling = CeilingFinder()
         self.nearest_object: Optional[float] = None
         self.sensor_pos = np.array(SENSOR_POS, dtype=np.float64)
         self.head_pan_deg = 0.0
@@ -530,22 +536,16 @@ class LidarSceneMixin:
         static = ~floor & ~in_person
         self.has_scan = True
 
-        self.proximity = np.full(PROXIMITY_SECTORS, np.inf)
-        near = pts[(pts[:, 2] >= FLOOR_HEIGHT) & (pts[:, 2] <= OBSTACLE_MAX_Z_M)]
         obstacles = pts[static & (pts[:, 2] <= OBSTACLE_MAX_Z_M)]
         self.nearest_object = float(np.hypot(obstacles[:, 0], obstacles[:, 1]).min()) if len(obstacles) else None
-        if len(near):
-            dist = np.hypot(near[:, 0], near[:, 1])
-            close = dist < ROBOT_RADIUS_M + PROXIMITY_RANGE_M
-            if close.any():
-                ang = np.arctan2(near[close, 0], near[close, 1])
-                sector = ((ang + math.pi) / (2 * math.pi) * PROXIMITY_SECTORS).astype(int) % PROXIMITY_SECTORS
-                np.minimum.at(self.proximity, sector, dist[close] - ROBOT_RADIUS_M)
-
         self._clear_passed(pts[~floor], now)
-        blocks = pts[static & (pts[:, 2] <= CEILING_HIDE_M)]
+        old_limit = self.ceiling.limit
+        limit = self.ceiling.update(pts, now)
+        if limit < old_limit and self.voxels:
+            self.voxels.keep(_dot_centres(self.voxels.keys)[0][:, 2] <= limit)
+        blocks = pts[static & (pts[:, 2] <= limit)]
         if len(blocks):
-            self.voxels.add(_dot_cells(to_room(blocks, self.pose), np.hypot(blocks[:, 0], blocks[:, 1])), now)
+            self.voxels.add(_dot_cells(to_room(blocks, self.pose), _dot_distance(blocks)), now)
         self.voxels.expire(now, self.dot_life)
         self._update_fit()
 
@@ -555,13 +555,14 @@ class LidarSceneMixin:
         if not self.voxels or len(scan) == 0:
             return
         centres, cell = _dot_centres(self.voxels.keys)
-        rel = to_robot(centres, self.pose) - self.sensor_pos
+        here = to_robot(centres, self.pose)
+        rel = here - self.sensor_pos
         age = now - self.voxels.times
         codes = self.voxels.codes()
         passed = _seen_past(rel, scan - self.sensor_pos) & (age > CLEAR_MIN_AGE_S)
         gone = passed & np.isin(codes, self._past)
         self._past = codes[passed & ~gone]
-        fine = _dot_size(np.hypot(rel[:, 0], rel[:, 1]))
+        fine = _dot_size(_dot_distance(here))
         coarse = (cell > fine * DOT_COARSE_RATIO) & (rel[:, 1] > 0) & (age > CLEAR_MIN_AGE_S)
         self.voxels.keep(~(gone | coarse))
 
@@ -804,6 +805,7 @@ class LidarSceneMixin:
         self.nearest_object = None
         self._past = np.empty(0, dtype=np.int64)
         self._fade_goal = self._fade_far = None
+        self.ceiling.reset()
         self.brake = None
         self._strip_reach = 0.0
         self.update()
@@ -1243,7 +1245,9 @@ class LidarView(LidarSceneMixin, QWidget):
         bucket = np.clip((strength * 8).astype(int), 0, 7)
         top = DOT_HEIGHT_COLOURS[-1][0]
         band = np.clip((centres[:, 2] / top * 12).astype(int), 0, 11)
-        ok = valid & (strength > 0.01)
+        height, start, slope = HEIGHT_LIMITS[self.preset]
+        reach = np.hypot(centres[:, 0], centres[:, 1])
+        ok = valid & (strength > 0.01) & (centres[:, 2] <= height + slope * np.maximum(0.0, reach - start))
 
         paths: Dict[tuple, QPainterPath] = {}
         for j in np.nonzero(ok)[0]:
@@ -1393,17 +1397,20 @@ uniform float u_life;
 uniform float u_fade_from;
 uniform vec2 u_here;
 uniform vec3 u_dim;
+uniform vec3 u_high;
 varying vec3 v_col;
 varying float v_depth;
 void main() {
     gl_Position = u_mvp * vec4(a_pos, 1.0);
     float age = clamp((u_now - a_seen) / u_life, 0.0, 1.0);
     float keep = 1.0 - smoothstep(u_fade_from, 1.0, age);
-    float reach = clamp((distance(a_pos.xy, u_here) - u_dim.x) / (u_dim.y - u_dim.x), 0.0, 1.0);
+    float away = distance(a_pos.xy, u_here);
+    float reach = clamp((away - u_dim.x) / (u_dim.y - u_dim.x), 0.0, 1.0);
     v_col = mix(u_fog, a_col, keep * mix(1.0, u_dim.z, reach));
     v_depth = dot(u_depth, vec4(a_pos, 1.0));
     float size = a_size * (0.35 + 0.65 * keep) * u_focal / max(gl_Position.w, 0.1);
     gl_PointSize = clamp(size, 1.5, u_max_size);
+    if (a_pos.z > u_high.x + u_high.z * max(0.0, away - u_high.y)) gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
 }
 """
 
@@ -1613,7 +1620,7 @@ class LidarGLView(LidarSceneMixin, QOpenGLWidget):
         self._pixel_scale = 1.0
         self._static = {}
         self._static_dirty = False
-        self._scene_cache = (None, None, None)
+        self._scene_cache = (None, None)
         self._buffers: Dict[str, tuple] = {}
         self._cone_cache: tuple = (None, None, None)
 
@@ -1779,33 +1786,10 @@ class LidarGLView(LidarSceneMixin, QOpenGLWidget):
         return out
 
     def _scene_geometry(self):
-        """Dots and proximity wedges, rebuilt only when a scan arrives."""
+        """Room dots, rebuilt only when a scan arrives."""
         if self._scene_cache[0] != self.scan_version:
-            self._scene_cache = (self.scan_version, self._dot_geometry(), self._proximity_geometry())
-        return self._scene_cache[1], self._scene_cache[2]
-
-    def _proximity_geometry(self):
-        """Floor wedges between the robot and anything closer than PROXIMITY_RANGE_M."""
-        sectors = np.nonzero(np.isfinite(self.proximity) & (self.proximity < PROXIMITY_RANGE_M))[0]
-        if len(sectors) == 0:
-            return None
-        step = 2 * math.pi / PROXIMITY_SECTORS
-        a0 = -math.pi + sectors * step
-        a1 = a0 + step
-        d = np.maximum(self.proximity[sectors], 0.05)
-        r0, r1 = np.full(len(sectors), ROBOT_RADIUS_M), ROBOT_RADIUS_M + d
-
-        def pt(r, a):
-            return np.stack([np.sin(a) * r, np.cos(a) * r, np.full(len(a), 0.004)], axis=1)
-
-        tris = _quads_to_tris(pt(r0, a0), pt(r1, a0), pt(r1, a1), pt(r0, a1))
-        danger = np.clip((PROXIMITY_RANGE_M - d) / (PROXIMITY_RANGE_M - PROXIMITY_DANGER_M), 0, 1)
-        amber, red = np.array([1.0, 0.7, 0.15]), np.array([1.0, 0.2, 0.12])
-        rgb = amber + (red - amber) * danger[:, None]
-        inner = np.concatenate([rgb, (0.15 + 0.45 * danger)[:, None]], axis=1)
-        outer = np.concatenate([rgb, np.zeros((len(d), 1))], axis=1)
-        cols = np.stack([inner, outer, outer, inner, outer, inner], axis=1).reshape(-1, 4)
-        return _verts(tris, cols)
+            self._scene_cache = (self.scan_version, self._dot_geometry())
+        return self._scene_cache[1]
 
     def _strip_geometry(self):
         """Auto-brake strip outline: side lines that fade in toward the stopping line."""
@@ -1917,6 +1901,7 @@ class LidarGLView(LidarSceneMixin, QOpenGLWidget):
         p.setUniformValue("u_fade_from", float(DOT_FADE_FROM))
         p.setUniformValue("u_here", QVector2D(float(self.shown_pose[0]), float(self.shown_pose[1])))
         p.setUniformValue("u_dim", self._qvec(self._dot_fade()))
+        p.setUniformValue("u_high", self._qvec(HEIGHT_LIMITS[self.preset]))
         buf = self._buffer_for("dots", data)
         self._attributes(p, ((0, 0, 3), (1, 12, 3), (2, 24, 1), (3, 28, 1)), DOT_STRIDE)
         self.gl.glDrawArrays(GL_POINTS, 0, len(data))
@@ -2015,7 +2000,7 @@ class LidarGLView(LidarSceneMixin, QOpenGLWidget):
         self._pixel_scale = dpr * zoom
 
         t0 = time.perf_counter()
-        dots, proximity = self._scene_geometry()
+        dots = self._scene_geometry()
         self._timings["geometry"] = self._timings.get("geometry", 0.0) + (time.perf_counter() - t0)
         mvp, depth = self._matrices(cam)
         room = self._room_matrix()
@@ -2046,7 +2031,6 @@ class LidarGLView(LidarSceneMixin, QOpenGLWidget):
         self._draw(GL_LINES, cone_edge, mvp, key="cone_edge")
         self._draw(GL_LINES, self._static["grid"], mvp @ grid, key="grid")
         self._draw(GL_LINES, self._static["rings"], mvp, key="rings")
-        self._draw(GL_TRIANGLES, proximity, mvp, key="proximity")
         self._draw(GL_TRIANGLES, self._strip_geometry(), mvp)
         gl.glDisable(GL_BLEND)
 
@@ -2290,7 +2274,7 @@ class LidarScreen(BaseScreen):
             return
         new = LidarView()
         for attr in ("has_scan", "voxels", "tracks", "_next_track", "last_scan_time", "preset", "target",
-                     "yaw_offset", "pitch", "distance", "_yaw", "focus_track", "proximity", "nearest_object",
+                     "yaw_offset", "pitch", "distance", "_yaw", "focus_track", "ceiling", "nearest_object",
                      "empty_message", "scan_version", "sensor_pos", "head_pan_deg", "head_tilt",
                      "_head_glide", "notice", "dot_life", "auto_fit", "_fit_scale", "_fade_goal",
                      "_fade_far", "pose", "shown_pose", "_lead", "pose_speed", "brake", "strip"):
