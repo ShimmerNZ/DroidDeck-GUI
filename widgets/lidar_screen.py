@@ -17,7 +17,7 @@ from typing import Dict, List, Optional
 
 import numpy as np
 from PyQt6.QtCore import QEvent, QPointF, QRectF, Qt, QTimer, pyqtSignal
-from PyQt6.QtGui import (QBrush, QColor, QFont, QLinearGradient, QPainter, QPainterPath, QPen, QPixmap,
+from PyQt6.QtGui import (QBrush, QColor, QEventPoint, QFont, QLinearGradient, QPainter, QPainterPath, QPen, QPixmap,
                          QMatrix4x4, QPolygonF, QRadialGradient, QVector2D, QVector3D, QVector4D)
 from PyQt6.QtOpenGL import (QOpenGLBuffer, QOpenGLFramebufferObject, QOpenGLFramebufferObjectFormat, QOpenGLShader,
                             QOpenGLShaderProgram, QOpenGLVersionFunctionsFactory, QOpenGLVersionProfile,
@@ -56,8 +56,6 @@ DOME_HALF_ANGLE_DEG = 96.0
 DEFAULT_DISTANCE = 9.6
 DEFAULT_PITCH = 0.49
 FIELD_OF_VIEW_DEG = 60.0
-DRIFT_AMPLITUDE = 0.55
-DRIFT_SPEED = 0.18
 CAMERA_EASE = 0.08
 VIEW_PRESETS = {
     "chase": {"target": (0.0, 3.2, 0.7), "pitch": 0.49, "distance": 9.6},
@@ -66,6 +64,11 @@ VIEW_PRESETS = {
 }
 VIEW_ORDER = ("chase", "top", "eye")
 HEAD_POS = np.array([0.0, 0.15, .82])
+# Degrees the eye view tilts at full head tilt either way from home
+HEAD_TILT_RANGE_DEG = 40.0
+# Head positions arrive with the scans; the drawn head glides from one to the next over the time between them
+HEAD_GLIDE_MIN_S = 0.05
+HEAD_GLIDE_MAX_S = 0.25
 CAMERA_HFOV_DEG = 66.0
 ATTENTION_MATCH_DEG = 12.0
 ATTENTION_TIMEOUT_S = 5.0
@@ -78,6 +81,7 @@ LIVE_TIMEOUT_S = 3.0
 LIVE_DETECT_FRAMES = 3
 NOTICE_SECONDS = 5.0
 STATUS_POLL_S = 2.0
+LEVEL_CONFIRM_MS = 4000
 
 FLOOR_HEIGHT = 0.06
 DOT_MIN_M = 0.02
@@ -139,6 +143,13 @@ PALETTES = {
     },
 }
 PALETTE = PALETTES["cyan"]
+LEVEL_CONFIRM_STYLE = """
+        QPushButton, QPushButton:hover, QPushButton:pressed {
+            background: #2a1c08;
+            color: #f2b233;
+            border: 1px solid #f2b233;
+        }
+"""
 DANGER_COL = (232, 64, 42)
 STRIP_COL = (204, 219, 224)
 STRIP_ALPHA = 0.32
@@ -162,6 +173,11 @@ AUTO_FIT_MIN_M = 2.5
 AUTO_FIT_PERCENTILE = 90
 AUTO_FIT_EASE = 0.04
 DPAD_ZOOM_STEP = 0.85
+DRAG_ZOOM_PER_PX = 0.005
+PINCH_MIN_PX = 40.0
+TAP_MAX_MOVE_PX = 12.0
+DOUBLE_TAP_S = 0.4
+TOUCH_EVENTS = (QEvent.Type.TouchBegin, QEvent.Type.TouchUpdate, QEvent.Type.TouchEnd, QEvent.Type.TouchCancel)
 
 
 def _read_mtl_colours(path: str) -> Dict[str, tuple]:
@@ -471,7 +487,6 @@ class LidarSceneMixin:
         self.yaw_offset = 0.0
         self.pitch = DEFAULT_PITCH
         self.distance = DEFAULT_DISTANCE
-        self.auto_sway = True
         self.auto_fit = True
         self._fit_scale = 1.0
         self._yaw = 0.0
@@ -481,6 +496,8 @@ class LidarSceneMixin:
         self.nearest_object: Optional[float] = None
         self.sensor_pos = np.array(SENSOR_POS, dtype=np.float64)
         self.head_pan_deg = 0.0
+        self.head_tilt = 0.0
+        self._head_glide = None
         self.notice: Optional[tuple] = None
         self.empty_message = ("NO LIDAR CONNECTED", "Check the L2's power and Ethernet cable")
         self._start = time.monotonic()
@@ -586,6 +603,23 @@ class LidarSceneMixin:
             self.shown_pose = self.shown_pose + gap * min(1.0, dt * DISPLAY_EASE)
         turn = self.pose[2] - self.shown_pose[2]
         self._lead = (math.cos(turn), math.sin(turn), *to_robot(self.pose[None, :2], self.shown_pose)[0])
+
+    def set_head(self, pan_deg: float, tilt: float, now: float):
+        """Take the head's latest pan (degrees) and tilt (-1..1, down positive)."""
+        last = self._head_glide
+        if last is None or now - last["start"] > LIVE_TIMEOUT_S:
+            self.head_pan_deg, self.head_tilt = pan_deg, tilt
+        gap = now - last["start"] if last else HEAD_GLIDE_MIN_S
+        self._head_glide = {"start": now, "time": min(HEAD_GLIDE_MAX_S, max(HEAD_GLIDE_MIN_S, gap)),
+                            "from": (self.head_pan_deg, self.head_tilt), "to": (pan_deg, tilt)}
+
+    def _advance_head(self, now: float):
+        """Glide the drawn head between the positions that arrive with the 10 Hz scans."""
+        g = self._head_glide
+        if g is None:
+            return
+        k = min(1.0, max(0.0, (now - g["start"]) / g["time"]))
+        self.head_pan_deg, self.head_tilt = (a + (b - a) * k for a, b in zip(g["from"], g["to"]))
 
     def _glide(self, x, y):
         """A robot frame position (or arrays of them) from the latest scan, moved to match the drawn pose."""
@@ -742,6 +776,7 @@ class LidarSceneMixin:
         for tr in self.tracks.values():
             tr.advance(now, dt)
         self._advance_pose(now, dt)
+        self._advance_head(now)
         self._advance_strip(dt)
 
     def nearest_person(self) -> Optional[float]:
@@ -771,7 +806,6 @@ class LidarSceneMixin:
         self.pitch = preset["pitch"]
         if self.preset != "eye":
             self.distance, self.target = self._fit_goal()
-        self.auto_sway = True
         self.auto_fit = True
         self.update()
 
@@ -785,44 +819,82 @@ class LidarSceneMixin:
 
     def mousePressEvent(self, event):
         self._drag_pos = event.position()
-        self.auto_sway = False
 
     def zoom(self, factor: float):
         """Scale the camera distance; the eye view has a fixed position so it doesn't zoom."""
         if self.preset == "eye":
             return
         self.distance = min(ZOOM_MAX_M, max(ZOOM_MIN_M, self.distance * factor))
-        self.auto_sway = False
         self.auto_fit = False
         self.update()
 
     def _init_touch(self):
-        self._pinching = False
+        self._pinch_span: Optional[float] = None
+        self._pinched = False
+        self._touch_start: Optional[QPointF] = None
+        self._last_tap = 0.0
         self.setAttribute(Qt.WidgetAttribute.WA_AcceptTouchEvents)
-        self.grabGesture(Qt.GestureType.PinchGesture)
 
     def event(self, event):
-        if event.type() == QEvent.Type.Gesture:
-            pinch = event.gesture(Qt.GestureType.PinchGesture)
-            if pinch is not None:
-                self._pinching = pinch.state() not in (Qt.GestureState.GestureFinished, Qt.GestureState.GestureCanceled)
-                factor = pinch.scaleFactor()
-                if factor > 0:
-                    self.zoom(1.0 / factor)
-                event.accept()
-                return True
+        if event.type() in TOUCH_EVENTS:
+            self._on_touch(event)
+            event.accept()
+            return True
         return super().event(event)
 
-    def mouseMoveEvent(self, event):
-        if self._drag_pos is None or self._pinching:
+    def _on_touch(self, event):
+        """One finger drags, two pinch to zoom, and a double tap resets the view. Once a second finger
+        lands, dragging waits until all fingers are lifted."""
+        kind = event.type()
+        down = [p.position() for p in event.points() if p.state() != QEventPoint.State.Released]
+        if kind == QEvent.Type.TouchBegin:
+            self._pinched = False
+            self._pinch_span = None
+            self._touch_start = self._drag_pos = down[0] if down else None
+        if kind in (QEvent.Type.TouchEnd, QEvent.Type.TouchCancel) or not down:
+            if kind == QEvent.Type.TouchEnd and self._touch_start is not None and not self._pinched:
+                now = time.monotonic()
+                if now - self._last_tap < DOUBLE_TAP_S:
+                    self.reset_view()
+                    now = 0.0
+                self._last_tap = now
+            self._touch_start = self._drag_pos = self._pinch_span = None
             return
-        delta = event.position() - self._drag_pos
-        self._drag_pos = event.position()
-        self.yaw_offset += delta.x() * 0.006
+        if len(down) >= 2:
+            self._pinched = True
+            gap = down[1] - down[0]
+            span = max(PINCH_MIN_PX, math.hypot(gap.x(), gap.y()))
+            if self._pinch_span is not None:
+                self.zoom(self._pinch_span / span)
+            self._pinch_span = span
+            return
+        self._pinch_span = None
+        if self._pinched or self._drag_pos is None:
+            return
+        if self._touch_start is not None:
+            moved = down[0] - self._touch_start
+            if math.hypot(moved.x(), moved.y()) < TAP_MAX_MOVE_PX:
+                return
+            self._touch_start = None
+            self._drag_pos = down[0]
+            return
+        self._drag_to(down[0])
+
+    def mouseMoveEvent(self, event):
+        if self._drag_pos is not None:
+            self._drag_to(event.position())
+
+    def _drag_to(self, pos: QPointF):
+        """Orbit the chase view, or zoom the top view (up is closer). The eye view only follows the head."""
+        delta = pos - self._drag_pos
+        self._drag_pos = pos
         if self.preset == "eye":
-            self.pitch = min(0.6, max(-0.3, self.pitch + delta.y() * 0.003))
-        else:
-            self.pitch = min(1.35, max(0.12, self.pitch + delta.y() * 0.004))
+            return
+        if self.preset == "top":
+            self.zoom(math.exp(delta.y() * DRAG_ZOOM_PER_PX))
+            return
+        self.yaw_offset += delta.x() * 0.006
+        self.pitch = min(1.35, max(0.12, self.pitch + delta.y() * 0.004))
         self.update()
 
     def mouseReleaseEvent(self, event):
@@ -834,24 +906,20 @@ class LidarSceneMixin:
     def wheelEvent(self, event):
         self.zoom(0.9 if event.angleDelta().y() > 0 else 1.1)
 
-    def _camera(self, t: float):
+    def _camera(self):
         """Camera position, forward, right and up vectors, and focal length. The top view is a flat map,
         so its focal length is simply pixels per metre."""
-        sway = 0.0
-        if self.preset == "eye" and self.auto_sway:
-            sway = 0.4 * DRIFT_AMPLITUDE * math.sin(t * DRIFT_SPEED)
-        goal = self.yaw_offset + sway
-        if self.preset == "eye":
-            goal += math.radians(self.head_pan_deg)
-        self._yaw += (goal - self._yaw) * CAMERA_EASE
         if self.auto_fit and self.preset != "eye":
             distance, target = self._fit_goal()
             self.distance += (distance - self.distance) * AUTO_FIT_EASE
             self.target = self.target + (target - self.target) * AUTO_FIT_EASE
+        self._yaw += (self.yaw_offset - self._yaw) * CAMERA_EASE
         if self.preset == "eye":
+            self._yaw = math.radians(self.head_pan_deg)
+            pitch = self.pitch + math.radians(self.head_tilt * HEAD_TILT_RANGE_DEG)
             pos = HEAD_POS.astype(np.float64)
-            fwd = np.array([math.sin(self._yaw) * math.cos(self.pitch), math.cos(self._yaw) * math.cos(self.pitch),
-                            -math.sin(self.pitch)])
+            fwd = np.array([math.sin(self._yaw) * math.cos(pitch), math.cos(self._yaw) * math.cos(pitch),
+                            -math.sin(pitch)])
         elif self.preset == "top":
             pos = self.target + np.array([0.0, 0.0, self.distance])
             right = np.array([math.cos(self._yaw), math.sin(self._yaw), 0.0])
@@ -1291,7 +1359,7 @@ class LidarView(LidarSceneMixin, QWidget):
         self.advance_tracks(now, dt)
         painter = QPainter(self)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-        cam = self._camera(now - self._start)
+        cam = self._camera()
 
         self._timed("background", self._draw_background, painter, cam)
         self._timed("trails", self._draw_trails_and_rings, painter, cam, now)
@@ -2069,7 +2137,7 @@ class LidarGLView(LidarSceneMixin, QOpenGLWidget):
         self.frame_times.append(now)
         t_start = time.perf_counter()
         self.advance_tracks(now, dt)
-        cam = self._camera(now - self._start)
+        cam = self._camera()
 
         painter = QPainter(self)
         if not self.failed:
@@ -2156,10 +2224,14 @@ class LidarScreen(BaseScreen):
         self.view_button.setFixedSize(110, 26)
         self.view_button.setFont(px_font(12, bold=True))
 
-        self.level_button = QPushButton("LEVEL FLOOR")
-        self.level_button.setFixedSize(110, 26)
+        self.level_button = QPushButton("CALIBRATE")
+        self.level_button.setFixedSize(124, 26)
         self.level_button.setFont(px_font(12, bold=True))
-        self.level_button.clicked.connect(self._level_floor)
+        self.level_button.clicked.connect(self._on_level_clicked)
+        self.level_confirm_timer = QTimer(self)
+        self.level_confirm_timer.setSingleShot(True)
+        self.level_confirm_timer.setInterval(LEVEL_CONFIRM_MS)
+        self.level_confirm_timer.timeout.connect(self._show_level_button)
 
         self.reset_button = QPushButton("RESET VIEW")
         self.reset_button.setFixedSize(110, 26)
@@ -2168,10 +2240,14 @@ class LidarScreen(BaseScreen):
         header.addWidget(self.title_label)
         header.addStretch(1)
         header.addWidget(self.stats_label)
-        header.addWidget(self.active_button)
-        header.addWidget(self.level_button)
         header.addWidget(self.view_button)
         header.addWidget(self.reset_button)
+        self.header_divider = QFrame()
+        self.header_divider.setFixedSize(1, 22)
+        self.header_divider.setStyleSheet("background: #666; border: none;")
+        header.addWidget(self.header_divider)
+        header.addWidget(self.active_button)
+        header.addWidget(self.level_button)
         self.view = self._make_view()
         self.reset_button.clicked.connect(lambda: self.view.reset_view())
         self.view_button.clicked.connect(lambda: self._next_view(1))
@@ -2257,9 +2333,9 @@ class LidarScreen(BaseScreen):
             return
         new = LidarView()
         for attr in ("has_scan", "voxels", "tracks", "_next_track", "last_scan_time", "preset", "target",
-                     "yaw_offset", "pitch", "distance", "auto_sway", "_yaw", "focus_track", "proximity", "nearest_object",
-                     "empty_message", "scan_version", "sensor_pos", "head_pan_deg", "notice", "dot_life",
-                     "auto_fit", "_fit_scale", "pose", "shown_pose", "_lead", "pose_speed", "brake", "strip"):
+                     "yaw_offset", "pitch", "distance", "_yaw", "focus_track", "proximity", "nearest_object",
+                     "empty_message", "scan_version", "sensor_pos", "head_pan_deg", "head_tilt",
+                     "_head_glide", "notice", "dot_life", "auto_fit", "_fit_scale", "pose", "shown_pose", "_lead", "pose_speed", "brake", "strip"):
             setattr(new, attr, getattr(old, attr))
         self.card_layout.replaceWidget(old, new)
         old.hide()
@@ -2274,7 +2350,7 @@ class LidarScreen(BaseScreen):
         self.stats_label.setStyleSheet("color: #9e9e9e; border: none; background: transparent;")
         self.active_button.setStyleSheet(button_style(checked_fill=primary))
         self.reset_button.setStyleSheet(button_style())
-        self.level_button.setStyleSheet(button_style())
+        self._show_level_button()
         self.view_button.setStyleSheet(button_style())
 
     # ---------- live lidar ----------
@@ -2293,20 +2369,35 @@ class LidarScreen(BaseScreen):
         self._streaming = False
         self._set_stream(self.isVisible(), force=True)
 
+    def _show_level_button(self):
+        """Draw the calibrate button, in amber while it waits for the confirming tap."""
+        waiting = self.level_confirm_timer.isActive()
+        self.level_button.setText("TAP TO CONFIRM" if waiting else "CALIBRATE")
+        self.level_button.setStyleSheet(button_style() + (LEVEL_CONFIRM_STYLE if waiting else ""))
+
+    def _on_level_clicked(self):
+        """Calibrating replaces the saved lidar mount angle, so it takes a second tap to confirm."""
+        if self.level_confirm_timer.isActive():
+            self.level_confirm_timer.stop()
+            self._level_floor()
+        else:
+            self.level_confirm_timer.start()
+        self._show_level_button()
+
     def _level_floor(self):
         """Ask the backend to measure the mount tilt and height from the floor and save them."""
         if self.send_websocket_message("lidar_level_floor"):
             self.level_button.setEnabled(False)
-            self.view.show_notice("LEVELLING - KEEP THE FLOOR AHEAD CLEAR", PALETTE["accent"])
+            self.view.show_notice("CALIBRATING - KEEP THE FLOOR AHEAD CLEAR", PALETTE["accent"])
             QTimer.singleShot(5000, lambda: self.level_button.setEnabled(True))
 
     def _on_level_result(self, message: Dict):
         self.level_button.setEnabled(True)
         if message.get("ok"):
-            self.view.show_notice(f"FLOOR LEVELLED  ·  {message.get('corrected_deg', 0):.1f}° CORRECTED  ·  "
+            self.view.show_notice(f"FLOOR CALIBRATED  ·  {message.get('corrected_deg', 0):.1f}° CORRECTED  ·  "
                                   f"HEIGHT {message.get('height_m', 0):.2f} m", PALETTE["person"])
         else:
-            self.view.show_notice(f"NOT LEVELLED: {message.get('error', 'unknown error')}".upper(), PALETTE["unknown"])
+            self.view.show_notice(f"NOT CALIBRATED: {message.get('error', 'unknown error')}".upper(), PALETTE["unknown"])
 
     def _on_lidar_alert(self, message: Dict):
         if message.get("kind") == "tilt":
@@ -2413,9 +2504,9 @@ class LidarScreen(BaseScreen):
         if decoded is None:
             return
         _, _, points, extras = decoded
-        if "head" in extras:
-            self.view.head_pan_deg = extras["head"][0]
         now = time.monotonic()
+        if "head" in extras:
+            self.view.set_head(*extras["head"], now)
         self._note_parked(extras.get("parked", False), now)
         self._follow_motion(points, extras.get("yaw"), now)
         self._update_dot_life(now)
@@ -2505,6 +2596,8 @@ class LidarScreen(BaseScreen):
 
     def hideEvent(self, event):
         self.frame_timer.stop()
+        self.level_confirm_timer.stop()
+        self._show_level_button()
         self._set_stream(False)
         super().hideEvent(event)
 
