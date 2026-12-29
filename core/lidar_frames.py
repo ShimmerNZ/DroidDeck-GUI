@@ -39,6 +39,7 @@ PERSON_MIN_WIDTH_M = 0.15
 PERSON_MAX_WIDTH_M = 0.9
 PERSON_MAX_FOOT_Z_M = 0.6
 PERSON_MIN_POINTS = 6
+CEILING_REACH_M = 0.12
 # A head is a cell at least this much higher than the cells around it, which
 # lets a group standing shoulder to shoulder be split into separate people
 HEAD_PROMINENCE_M = 0.12
@@ -156,19 +157,32 @@ def _split_heads(cells: np.ndarray, centres: np.ndarray, zmax: np.ndarray) -> Li
     return [cells[(owner == k) & near] for k in range(len(heads))]
 
 
+def camera_label(centre, bearings_deg: Optional[List[float]], match_deg: float = 12.0,
+                 origin: Tuple[float, float] = (0.0, 0.0)) -> str:
+    """PERSON when a camera person lies within match_deg of this direction from origin, otherwise UNKNOWN."""
+    if bearings_deg:
+        bearing = math.degrees(math.atan2(centre[0] - origin[0], centre[1] - origin[1]))
+        if min(abs(bearing - b) for b in bearings_deg) <= match_deg:
+            return "PERSON"
+    return "UNKNOWN"
+
+
 def detect_people(points: np.ndarray, bearings_deg: Optional[List[float]] = None,
-                  match_deg: float = 12.0, origin: Tuple[float, float] = (0.0, 0.0)) -> List[Dict]:
+                  match_deg: float = 12.0, origin: Tuple[float, float] = (0.0, 0.0),
+                  max_z: float = MAX_Z_M) -> List[Dict]:
     """Person-shaped clusters: narrow, 0.7-2.4 m tall columns that reach the floor.
 
     A cluster with two or more distinct heads is split into one detection per
     head. Clusters under SHORT_PERSON_M are marked "short" so the caller can
     hold them back until they move. Clusters are labelled PERSON when a camera person lies within
     match_deg of their bearing as seen from origin (the camera's position), otherwise UNKNOWN. A person standing against a
-    wall merges with it and is not reported.
+    wall merges with it and is not reported. Points above max_z, the ceiling, are left out, and
+    whatever reaches it is taken for a wall or cupboard.
     """
     if points is None or len(points) == 0:
         return []
-    pts = points[(points[:, 2] > MIN_Z_M) & (points[:, 2] < MAX_Z_M)]
+    pts = points[(points[:, 2] > MIN_Z_M) & (points[:, 2] < min(MAX_Z_M, max_z))]
+    tallest = min(PERSON_MAX_HEIGHT_M, max_z - CEILING_REACH_M)
     if len(pts) == 0:
         return []
 
@@ -197,7 +211,7 @@ def detect_people(points: np.ndarray, bearings_deg: Optional[List[float]] = None
             top = float(zmax[comp].max())
             if not (PERSON_MIN_WIDTH_M <= width <= PERSON_MAX_WIDTH_M):
                 continue
-            if not (PERSON_MIN_HEIGHT_M <= top <= PERSON_MAX_HEIGHT_M):
+            if not (PERSON_MIN_HEIGHT_M <= top <= tallest):
                 continue
             n = counts[comp].sum()
             if zmin[comp].min() > PERSON_MAX_FOOT_Z_M or n < PERSON_MIN_POINTS:
@@ -206,11 +220,7 @@ def detect_people(points: np.ndarray, bearings_deg: Optional[List[float]] = None
                 continue
 
             cx, cy = sums[comp].sum(axis=0) / n
-            label = "UNKNOWN"
-            if bearings_deg:
-                bearing = math.degrees(math.atan2(cx - origin[0], cy - origin[1]))
-                if min(abs(bearing - b) for b in bearings_deg) <= match_deg:
-                    label = "PERSON"
+            label = camera_label((cx, cy), bearings_deg, match_deg, origin)
             detections.append({
                 "box": (cx0, cy0, cx1, cy1, top),
                 "centre": (float(cx), float(cy)),

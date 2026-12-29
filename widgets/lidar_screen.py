@@ -27,8 +27,9 @@ from PyQt6.QtWidgets import QFrame, QHBoxLayout, QLabel, QPushButton, QVBoxLayou
 
 from core.logger import get_logger
 from core.lidar_ceiling import CeilingFinder
-from core.lidar_frames import FRAME_MAGICS, decode_frame, detect_people
+from core.lidar_frames import FRAME_MAGICS, camera_label, decode_frame, detect_people
 from core.lidar_motion import RoomTracker, to_robot, to_room, wrap_angle
+from core.lidar_movers import MoverFinder
 from core.theme_manager import theme_manager
 from widgets.base_screen import BaseScreen
 from widgets.camera_screen import CARD_OBJECT_NAME, button_style, card_style, px_font
@@ -126,6 +127,16 @@ CENTRE_CREEP = 0.15
 STILL_DISTANCE_M = 0.06
 HEADING_MIN_MOVE_M = 0.1
 MOVER_MIN_M = 0.5
+# Something seen moving against the background needs less travel to be shown, but has to last this long
+SEEN_MOVING_MIN_M = 0.25
+SEEN_MOVING_MIN_S = 0.4
+# A shape found without movement is dropped when a mover is this close, as they're the same person
+SAME_PERSON_M = 0.7
+# A figure that stays within IDLE_MOVE_M for this long goes back to being part of the room
+IDLE_MOVE_M = 0.25
+IDLE_SHORT_S = 5.0
+IDLE_TALL_S = 30.0
+SHORT_FIGURE_M = 1.2
 CAMERA_PEOPLE_MAX_AGE_S = 0.5
 DISPLAY_EASE = 12.0
 TRAIL_SECONDS = 3.0
@@ -404,6 +415,8 @@ class PersonTrack:
         self.phase = 0.0
         self.first_seen = now
         self.last_seen = now
+        self.last_moved = now
+        self.anchor = self.centre.copy()
         self.confirmed = False
         self.camera_confirmed = False
         self.pop_start: Optional[float] = None
@@ -413,6 +426,11 @@ class PersonTrack:
 
     def predicted(self, now: float, limit: float) -> np.ndarray:
         return self.centre + self.velocity * min(max(0.0, now - self.last_seen), limit)
+
+    def idle(self, now: float) -> bool:
+        """Hasn't moved for so long that it's more likely furniture, unless the camera saw a person."""
+        return not self.camera_confirmed and now - self.last_moved > (IDLE_SHORT_S if self.height < SHORT_FIGURE_M
+                                                                      else IDLE_TALL_S)
 
     def visible(self, now: float) -> bool:
         return self.confirmed and now - self.last_seen <= TRACK_VISIBLE_S
@@ -435,6 +453,9 @@ class PersonTrack:
             self.height = top
         else:
             self.height += (top - self.height) * (0.3 if top > self.height else 0.05)
+        if np.linalg.norm(self.centre - self.anchor) > IDLE_MOVE_M:
+            self.anchor = self.centre.copy()
+            self.last_moved = now
         self.trail.append((self.centre[0], self.centre[1], now))
         while self.trail and now - self.trail[0][2] > TRAIL_SECONDS:
             self.trail.popleft()
@@ -452,8 +473,10 @@ class PersonTrack:
         if detection.get("label") == "PERSON":
             self.camera_confirmed = True
         if not self.confirmed:
-            self.confirmed = (self.camera_confirmed
-                              or float(np.linalg.norm(self.centre - self.origin)) >= MOVER_MIN_M)
+            travelled = float(np.linalg.norm(self.centre - self.origin))
+            seen_moving = (detection.get("moving") and travelled >= SEEN_MOVING_MIN_M
+                           and now - self.first_seen >= SEEN_MOVING_MIN_S)
+            self.confirmed = self.camera_confirmed or seen_moving or travelled >= MOVER_MIN_M
 
     def advance(self, now: float, dt: float):
         target = self.predicted(now, SCAN_INTERVAL_S * 1.5)
@@ -582,7 +605,8 @@ class LidarSceneMixin:
         offset = to_robot(old[None, :2], self.pose)[0]
 
         for tr in self.tracks.values():
-            tr.centre, tr.display, tr.origin = (rot @ p + offset for p in (tr.centre, tr.display, tr.origin))
+            tr.centre, tr.display, tr.origin, tr.anchor = (
+                rot @ p + offset for p in (tr.centre, tr.display, tr.origin, tr.anchor))
             tr.heading, tr.velocity = rot @ tr.heading, rot @ tr.velocity
             tr.trail = deque((c * x - s * y + offset[0], s * x + c * y + offset[1], t) for x, y, t in tr.trail)
 
@@ -2119,6 +2143,7 @@ class LidarScreen(BaseScreen):
         self.subscribe("lidar_level_result", self._on_level_result)
         self.subscribe("lidar_alert", self._on_lidar_alert)
         self.tracker = RoomTracker()
+        self.movers = MoverFinder()
         self._live_frames: deque = deque(maxlen=LIVE_DETECT_FRAMES)
         self._last_live = 0.0
         self._lidar_status: Dict = {}
@@ -2398,6 +2423,7 @@ class LidarScreen(BaseScreen):
         pose = self.tracker.update(points, yaw, self._settled(now), now, people)
         if self.tracker.restarted:
             self._live_frames.clear()
+            self.movers.reset()
         elif not np.array_equal(old, pose):
             for i, frame in enumerate(self._live_frames):
                 self._live_frames[i] = to_robot(to_room(frame, old), pose).astype(np.float32)
@@ -2459,11 +2485,23 @@ class LidarScreen(BaseScreen):
                            "speed": extras.get("speed")} if "brake_gap" in extras else None
         self._last_live = now
         self._live_frames.append(points)
-        detections = detect_people(np.concatenate(self._live_frames), self._camera_bearings(),
-                                   origin=(float(HEAD_POS[0]), float(HEAD_POS[1])))
-        self.view.set_scan(points, detections)
+        self.view.set_scan(points, self._find_people(points, now))
         self._scan_times.append(now)
         self._update_stats(len(points), self.view.tracked_count())
+
+    def _find_people(self, points: np.ndarray, now: float) -> List[Dict]:
+        """People in this scan: whatever moves against the background, plus person shapes standing clear."""
+        limit = self.view.ceiling.limit
+        bearings, origin = self._camera_bearings(), (float(HEAD_POS[0]), float(HEAD_POS[1]))
+        tracked = [t.detection for t in self.view.visible_tracks(now) if not t.idle(now)]
+        found = self.movers.update(points, self.view.pose, self.view.sensor_pos, limit, now, tracked)
+        for det in found:
+            det["label"] = camera_label(det["centre"], bearings, origin=origin)
+        for det in detect_people(np.concatenate(self._live_frames), bearings, origin=origin, max_z=limit):
+            if det["label"] == "PERSON" and all(
+                    math.dist(det["centre"], other["centre"]) > SAME_PERSON_M for other in found):
+                found.append(det)
+        return found
 
     def _tick(self):
         now = time.monotonic()
@@ -2473,6 +2511,7 @@ class LidarScreen(BaseScreen):
             self._live_frames.clear()
             self._scan_times.clear()
             self.tracker.reset()
+            self.movers.reset()
             self.view.clear()
             self._show_lidar_status()
         if not self._last_live:
